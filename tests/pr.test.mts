@@ -307,16 +307,26 @@ test("resolveMergeMethod と resolvePrContent の境界値・異常入力を単�
 		/同時に指定できません/,
 	);
 
-	// 機密・内部ファイル（.env / .env.local / .mdw/models.local.env / .git/config）は --body-file に指定できない。
+	// 機密・内部ファイル（.env / .env.local / .envrc / mise.local.toml / .mise/config.local.toml / .mdw/models.local.env / .git/config）は --body-file に指定できない。
 	fs.writeFileSync(path.join(temp, ".env"), "SECRET=1\n");
 	fs.writeFileSync(path.join(temp, ".env.local"), "SECRET=2\n");
+	fs.writeFileSync(path.join(temp, ".envrc"), "export SECRET=3\n");
+	fs.writeFileSync(path.join(temp, "mise.local.toml"), "[env]\nSECRET='4'\n");
+	fs.mkdirSync(path.join(temp, ".mise"), { recursive: true });
+	fs.writeFileSync(
+		path.join(temp, ".mise/config.local.toml"),
+		"[env]\nSECRET='5'\n",
+	);
 	fs.mkdirSync(path.join(temp, ".mdw"), { recursive: true });
-	fs.writeFileSync(path.join(temp, ".mdw/models.local.env"), "TOKEN=3\n");
+	fs.writeFileSync(path.join(temp, ".mdw/models.local.env"), "TOKEN=6\n");
 	fs.mkdirSync(path.join(temp, ".git"), { recursive: true });
 	fs.writeFileSync(path.join(temp, ".git/config"), "[core]\n");
 	for (const sensitivePath of [
 		".env",
 		".env.local",
+		".envrc",
+		"mise.local.toml",
+		".mise/config.local.toml",
 		".mdw/models.local.env",
 		".git/config",
 	]) {

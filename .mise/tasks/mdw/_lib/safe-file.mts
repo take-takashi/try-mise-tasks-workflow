@@ -8,7 +8,20 @@ export function isSensitiveWorktreePath(relativePath: string) {
 	const segments = normalized.split("/").filter(Boolean);
 	if (segments.includes(".git")) return true;
 	const base = segments.at(-1) ?? "";
-	if (base === ".env" || base.startsWith(".env.")) return true;
+	if (
+		base === ".env" ||
+		base.startsWith(".env.") ||
+		base === ".envrc" ||
+		base.endsWith(".local.env")
+	) {
+		return true;
+	}
+	if (
+		/^\.?mise(?:\.[^/]+)?\.local\.toml$/.test(base) ||
+		/^config(?:\.[^/]+)?\.local\.toml$/.test(base)
+	) {
+		return true;
+	}
 	if (
 		normalized === ".mdw/models.local.env" ||
 		normalized.endsWith("/.mdw/models.local.env")
