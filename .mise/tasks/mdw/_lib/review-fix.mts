@@ -4,8 +4,14 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { timeoutSeconds } from "./agent-client.mts";
 import { runCommand } from "./command.mts";
-import { addIssueLabels, asPlainText } from "./github-pr.mts";
+import {
+	addIssueLabels,
+	asPlainText,
+	parseGithubRepoFromRemote,
+} from "./github-pr.mts";
 import { replyToReviewThread } from "./review-threads.mts";
+
+export { parseGithubRepoFromRemote };
 
 const defaultPromptDir = fileURLToPath(
 	new URL("../prompts/review", import.meta.url),
@@ -157,23 +163,6 @@ export function resolveLinkedIssueNumber({
 			: null;
 	const branchIssue = branchMatch ? parseSafePositiveInt(branchMatch[1]) : null;
 	if (branchIssue !== null) return branchIssue;
-	return null;
-}
-
-export function parseGithubRepoFromRemote(remoteUrl) {
-	if (typeof remoteUrl !== "string") return null;
-	const trimmed = remoteUrl.trim();
-	const patterns = [
-		/^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?\/?$/i,
-		/^git@github\.com:([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?$/i,
-		/^ssh:\/\/git@github\.com\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?\/?$/i,
-	];
-	for (const pattern of patterns) {
-		const match = pattern.exec(trimmed);
-		if (match && match[2] !== "." && match[2] !== "..") {
-			return { owner: match[1], repo: match[2] };
-		}
-	}
 	return null;
 }
 

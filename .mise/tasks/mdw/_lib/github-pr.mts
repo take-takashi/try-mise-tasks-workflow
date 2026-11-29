@@ -3,6 +3,23 @@ import { runCommand } from "./command.mts";
 const pullRequestPattern =
 	/^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/i;
 
+export function parseGithubRepoFromRemote(remoteUrl) {
+	if (typeof remoteUrl !== "string") return null;
+	const trimmed = remoteUrl.trim();
+	const patterns = [
+		/^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?\/?$/i,
+		/^git@github\.com:([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?$/i,
+		/^ssh:\/\/git@github\.com\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+?)(?:\.git)?\/?$/i,
+	];
+	for (const pattern of patterns) {
+		const match = pattern.exec(trimmed);
+		if (match && match[2] !== "." && match[2] !== "..") {
+			return { owner: match[1], repo: match[2] };
+		}
+	}
+	return null;
+}
+
 export function parsePullRequestUrl(url) {
 	const match = typeof url === "string" && pullRequestPattern.exec(url);
 	if (!match || match[2] === "." || match[2] === "..")
@@ -167,6 +184,8 @@ export async function verifyOpenPullRequest(
 		...parsed,
 		pr,
 		body: typeof pr.body === "string" ? pr.body : "",
+		draft: Boolean(pr.draft),
+		nodeId: typeof pr.node_id === "string" ? pr.node_id : null,
 		baseSha: pr.base?.sha ?? null,
 		headSha: pr.head.sha,
 		headRef: pr.head?.ref ?? null,
