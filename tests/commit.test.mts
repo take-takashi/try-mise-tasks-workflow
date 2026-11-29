@@ -232,6 +232,31 @@ process.stdout.write(JSON.stringify({ status: "SUCCESS", structured_output: { me
 	assert.deepEqual(result.paths, ["keep.txt"]);
 	assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
 
+	// 未追跡ファイルを明示指定して AI 生成するときに、新規ファイルの内容がプロンプトへ渡される。
+	const promptLog = path.join(temp, "prompt.txt");
+	fs.writeFileSync(
+		path.join(bin, "agy"),
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv[2] === "models") { console.log("gemini-3.8-flash-medium"); process.exit(0); }
+const stdin = fs.readFileSync(0, "utf8");
+fs.writeFileSync(${JSON.stringify(promptLog)}, stdin);
+process.stdout.write(JSON.stringify({ status: "SUCCESS", structured_output: { message: "feat(new): 新規ファイルを追加する" } }));
+`,
+		{ mode: 0o755 },
+	);
+	fs.writeFileSync(
+		path.join(root, "brand-new.txt"),
+		"UNIQUE_NEW_CONTENT_123\n",
+	);
+	const newFileCommit = await runCommit({
+		cwd: root,
+		files: ["brand-new.txt"],
+		env,
+	});
+	assert.equal(newFileCommit.message, "feat(new): 新規ファイルを追加する");
+	assert.match(fs.readFileSync(promptLog, "utf8"), /UNIQUE_NEW_CONTENT_123/);
+
 	// 3 回すべて不正出力を返す CLI ではエラー終了し、未ステージファイルをステージして汚さない。
 	fs.writeFileSync(
 		path.join(bin, "agy"),
@@ -382,7 +407,33 @@ test("安全境界・異常系・pathspec 注入・事前ステージ混入・�
 	runCmd(["git", "reset", "-q", "HEAD", "--", ".env"], root);
 	fs.rmSync(path.join(root, ".env"));
 
+	// リネーム済みステージ（git mv）で移動先のみ明示指定した場合は、移動元削除の混入を防ぐため拒否する。
+	runCmd(["git", "mv", "keep.txt", "renamed-keep.txt"], root);
+	await assert.rejects(
+		runCommit({
+			cwd: root,
+			message: "refactor: リネーム先のみ指定",
+			files: ["renamed-keep.txt"],
+		}),
+		/指定外のファイルが既にステージ/,
+	);
+	runCmd(["git", "reset", "-q", "--hard", "HEAD"], root);
+
+	// ディレクトリ指定配下の外部シンボリックリンクも拒否する。
+	fs.mkdirSync(path.join(root, "dir-escape"), { recursive: true });
+	fs.symlinkSync(outside, path.join(root, "dir-escape/link.txt"));
+	await assert.rejects(
+		runCommit({
+			cwd: root,
+			message: "chore: dir symlink escape",
+			files: ["dir-escape"],
+		}),
+		/作業ツリー外/,
+	);
+	fs.rmSync(path.join(root, "dir-escape"), { recursive: true, force: true });
+
 	// --message と --message-file の同時指定を拒否する。
+	fs.writeFileSync(path.join(root, "keep.txt"), "both\n");
 	fs.writeFileSync(path.join(root, "msg.txt"), "chore: file\n");
 	await assert.rejects(
 		runCommit({

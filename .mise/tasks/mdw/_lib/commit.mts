@@ -275,25 +275,30 @@ export async function resolveTargetPaths(
 
 async function listStagedPaths(root: string, env: NodeJS.ProcessEnv) {
 	const out = (
-		await runGit(["diff", "--cached", "--name-only", "-z"], { cwd: root, env })
+		await runGit(["diff", "--cached", "--no-renames", "--name-only", "-z"], {
+			cwd: root,
+			env,
+		})
 	).stdout.toString("utf8");
 	return out.split("\0").filter(Boolean);
 }
 
-function isWithinTargets(filePath: string, targetPaths: string[]) {
-	return targetPaths.some(
-		(target) => filePath === target || filePath.startsWith(`${target}/`),
-	);
-}
-
-function assertNoBlockedPaths(paths: string[]) {
+function assertSafePlannedPaths(root: string, paths: string[]) {
+	const realRoot = fs.realpathSync(root);
 	for (const item of paths) {
 		if (isBlockedCommitPath(item)) {
 			throw new Error(
 				`秘密情報または保護対象のファイルがコミット対象に含まれています: ${item}`,
 			);
 		}
+		assertNoSymlinkEscape(realRoot, path.resolve(realRoot, item), item);
 	}
+}
+
+function isWithinTargets(filePath: string, targetPaths: string[]) {
+	return targetPaths.some(
+		(target) => filePath === target || filePath.startsWith(`${target}/`),
+	);
 }
 
 export async function planCommitPaths(
@@ -308,7 +313,7 @@ export async function planCommitPaths(
 				"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
 			);
 		}
-		assertNoBlockedPaths(staged);
+		assertSafePlannedPaths(root, staged);
 		return staged;
 	}
 
@@ -326,6 +331,7 @@ export async function planCommitPaths(
 			[
 				"status",
 				"--porcelain=v1",
+				"--no-renames",
 				"-z",
 				"--untracked-files=all",
 				"--",
@@ -336,14 +342,9 @@ export async function planCommitPaths(
 	).stdout.toString("utf8");
 	const entries = out.split("\0").filter(Boolean);
 	const dirty: string[] = [];
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
-		const status = entry.slice(0, 2);
+	for (const entry of entries) {
 		const filePath = entry.slice(3);
 		if (filePath) dirty.push(filePath);
-		if (status.includes("R") || status.includes("C")) {
-			index++;
-		}
 	}
 	const planned = [...new Set([...staged, ...dirty])].sort();
 	if (planned.length === 0) {
@@ -351,7 +352,7 @@ export async function planCommitPaths(
 			"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
 		);
 	}
-	assertNoBlockedPaths(planned);
+	assertSafePlannedPaths(root, planned);
 	return planned;
 }
 
@@ -378,6 +379,31 @@ async function buildDiffSummaryForAi({
 	const diffText = diffResult.stdout.toString("utf8").trim();
 	if (diffText) {
 		chunks.push(`差分:\n${diffText}`);
+	}
+	if (!stagedOnly && paths.length > 0) {
+		const untrackedOut = (
+			await runGit(
+				["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths],
+				{ cwd: root, env, allowNonZero: true },
+			)
+		).stdout.toString("utf8");
+		const untracked = untrackedOut.split("\0").filter(Boolean);
+		for (const relPath of untracked) {
+			const fullPath = path.resolve(root, relPath);
+			try {
+				const stats = fs.lstatSync(fullPath);
+				if (stats.isSymbolicLink() || !stats.isFile()) continue;
+				const buf = fs.readFileSync(fullPath);
+				if (buf.includes(0)) {
+					chunks.push(`新規バイナリーファイル: ${relPath}`);
+					continue;
+				}
+				const snippet = buf.toString("utf8").slice(0, 4000).trim();
+				if (snippet) {
+					chunks.push(`新規ファイル (${relPath}):\n${snippet}`);
+				}
+			} catch {}
+		}
 	}
 	const combined = chunks.join("\n\n");
 	if (combined.length <= maxDiffCharsForAi) return combined;
@@ -419,7 +445,7 @@ async function generateCommitMessage({
 		additionalProperties: false,
 		required: ["message"],
 		properties: {
-			message: { type: "string", minLength: 1 },
+			message: { type: "string", minLength: 1, maxLength: 200 },
 		},
 	};
 	for (let attempt = 0; attempt < 3; attempt++) {
@@ -427,7 +453,11 @@ async function generateCommitMessage({
 			const { data } = await agent.runStructured(settings, prompt, schema, {
 				tools: "",
 			});
-			return validateCommitMessage(data?.message);
+			const validated = validateCommitMessage(data?.message);
+			if (validated.includes("\n")) {
+				throw new Error("AI 生成メッセージは 1 行で返してください。");
+			}
+			return validated;
 		} catch (error) {
 			if (attempt === 2) {
 				throw new Error(
@@ -505,7 +535,7 @@ export async function stageTargetPaths(
 			);
 		}
 	}
-	assertNoBlockedPaths(stagedPaths);
+	assertSafePlannedPaths(root, stagedPaths);
 	return stagedPaths;
 }
 
