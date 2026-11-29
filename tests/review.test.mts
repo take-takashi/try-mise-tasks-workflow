@@ -14,8 +14,12 @@ import { runCommand } from "../.mise/tasks/mdw/_lib/command.mts";
 import { prepare, runRole } from "../.mise/tasks/mdw/_lib/review.mts";
 import {
 	buildReviewPrompt,
+	parseReviewRoles,
+	resolveDiffContextMaxBytes,
 	validateReview,
 } from "../.mise/tasks/mdw/_lib/review-data.mts";
+import { run as runJudge } from "../.mise/tasks/mdw/review/judge.mts";
+import { run as runReview } from "../.mise/tasks/mdw/review.mts";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
 function command(file, args, options) {
@@ -520,5 +524,229 @@ test("コピーしたMDWをmiseから実行し、異なるプロバイダーを�
 			fs.readFileSync(path.join(root, ".reviews/manifest.json"), "utf8"),
 		),
 		manifest,
+	);
+});
+
+test("parseReviewRoles・resolveDiffContextMaxBytes・buildReviewPrompt（増分・共有差分・チルダ退避）を単体検証する", () => {
+	assert.deepEqual(parseReviewRoles(undefined), [
+		"security",
+		"architecture",
+		"quality",
+	]);
+	assert.deepEqual(parseReviewRoles("quality, security, quality"), [
+		"security",
+		"quality",
+	]);
+	for (const bad of ["", "  ", "security,", "unknown"]) {
+		assert.throws(() => parseReviewRoles(bad));
+	}
+
+	assert.equal(resolveDiffContextMaxBytes({}), 65536);
+	assert.equal(
+		resolveDiffContextMaxBytes({ MDW_REVIEW_DIFF_MAX_BYTES: "0" }),
+		0,
+	);
+	assert.throws(
+		() => resolveDiffContextMaxBytes({ MDW_REVIEW_DIFF_MAX_BYTES: "-1" }),
+		/0 以上の整数/,
+	);
+	assert.throws(
+		() => resolveDiffContextMaxBytes({ MDW_REVIEW_DIFF_MAX_BYTES: "2097152" }),
+		/1048576/,
+	);
+
+	const manifest = {
+		merge_base_commit: "1111111111111111111111111111111111111111",
+		diff_base_commit: "3333333333333333333333333333333333333333",
+		previous_head_commit: "3333333333333333333333333333333333333333",
+		head_commit: "2222222222222222222222222222222222222222",
+		review_mode: "incremental",
+		changed_files: [
+			{ path: "app.mts", binary: false, path_encoding_error: false },
+		],
+	};
+	const prompt = buildReviewPrompt("security", manifest, {
+		sharedDiff: "diff --git a/app.mts b/app.mts\n+~~~\n+ok\n",
+	});
+	assert.match(prompt, /レビューモード: 増分レビュー/);
+	assert.match(
+		prompt,
+		/対象コミット範囲: 3333333333333333333333333333333333333333 から 2222222222222222222222222222222222222222 まで/,
+	);
+	assert.match(prompt, /~~~~\ndiff --git a\/app\.mts b\/app\.mts/);
+});
+
+test("増分レビュー（--incremental / --since）・--roles 絞り込み・共有差分切り詰め・異常系を検証する", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdw-review-inc-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const bin = path.join(root, ".fake-bin");
+	fs.mkdirSync(bin);
+	fs.cpSync(path.join(project, ".mise"), path.join(root, ".mise"), {
+		recursive: true,
+	});
+	command("git", ["init", "-b", "main"], { cwd: root });
+	command("git", ["config", "user.name", "Test User"], { cwd: root });
+	command("git", ["config", "user.email", "test@example.com"], { cwd: root });
+	command("git", ["config", "commit.gpgsign", "false"], { cwd: root });
+	fs.writeFileSync(path.join(root, ".gitignore"), ".fake-bin/\n");
+	fs.writeFileSync(path.join(root, "a.txt"), "base\n");
+	command("git", ["add", "."], { cwd: root });
+	command("git", ["commit", "-m", "chore: init"], { cwd: root });
+
+	command("git", ["switch", "-c", "feat/inc"], { cwd: root });
+	fs.writeFileSync(path.join(root, "a.txt"), "first change\n");
+	command("git", ["add", "a.txt"], { cwd: root });
+	command("git", ["commit", "-m", "feat: first"], { cwd: root });
+	const firstHead = command("git", ["rev-parse", "HEAD"], { cwd: root });
+
+	const fakeAgy = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "models") {
+  console.log("gemini-4-hydrogen-medium");
+  process.exit(0);
+}
+const prompt = fs.readFileSync(0, "utf8");
+if (prompt.includes("Judge")) {
+  console.log(JSON.stringify({
+    status: "SUCCESS",
+    structured_output: { decisions: [{ id: "security:1", verdict: "accepted", reason: "確認済みです。", duplicate_of: null }] }
+  }));
+  process.exit(0);
+}
+const role = prompt.includes("セキュリティ") ? "security" : "other";
+const findings = role === "security"
+  ? [{ severity: "low", file: "b.txt", line: 1, title: "テスト指摘", evidence: "根拠", recommendation: "修正案" }]
+  : [];
+const filesMatch = /変更ファイルの一覧[^:]*: (\\[.*\\])/.exec(prompt);
+const files = filesMatch ? JSON.parse(filesMatch[1]) : [];
+console.log(JSON.stringify({
+  status: "SUCCESS",
+  structured_output: {
+    findings,
+    limitations: [],
+    file_coverage: files.map((f) => ({ file: f.path, status: "reviewed", detail: "確認済み" })),
+  }
+}));
+`;
+	fs.writeFileSync(path.join(bin, "agy"), fakeAgy, { mode: 0o755 });
+
+	const env = {
+		...process.env,
+		PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+		MDW_DEFAULT_PROVIDER: "agy",
+		MDW_DEFAULT_BILLING: "subscription",
+		MDW_DEFAULT_MODEL: "gemini-4-hydrogen-medium",
+		MDW_REVIEW_MODEL: "gemini-4-hydrogen-medium",
+		MDW_REVIEW_SECURITY_MODEL: "gemini-4-hydrogen-medium",
+		MDW_REVIEW_JUDGE_MODEL: "gemini-4-hydrogen-medium",
+	};
+
+	// 前回レビューがない状態での --incremental は拒否する。
+	await assert.rejects(
+		runReview({
+			baseRef: "main",
+			headRef: "HEAD",
+			cwd: root,
+			incremental: true,
+			env,
+		}),
+		/前回のレビュー結果/,
+	);
+
+	// 1 回目: フルレビュー（--roles security のみ）。
+	const firstSummary = await runReview({
+		baseRef: "main",
+		headRef: "HEAD",
+		cwd: root,
+		roles: "security",
+		env,
+	});
+	assert.equal(firstSummary.target.review_mode, "full");
+	assert.deepEqual(firstSummary.target.roles, ["security"]);
+	assert.equal(firstSummary.reviews.length, 1);
+	assert.ok(fs.existsSync(path.join(root, ".reviews/diff.txt")));
+	assert.equal(fs.existsSync(path.join(root, ".reviews/quality.json")), false);
+
+	// 2 コミット目を追加し、--incremental で増分差分（b.txt のみ）をレビュー → Judge まで連動する。
+	fs.writeFileSync(path.join(root, "b.txt"), `${"あいうえお".repeat(20)}\n`);
+	command("git", ["add", "b.txt"], { cwd: root });
+	command("git", ["commit", "-m", "feat: second"], { cwd: root });
+
+	const secondSummary = await runReview({
+		baseRef: "main",
+		headRef: "HEAD",
+		cwd: root,
+		roles: "security,quality",
+		incremental: true,
+		env: { ...env, MDW_REVIEW_DIFF_MAX_BYTES: "40" },
+	});
+	assert.equal(secondSummary.target.review_mode, "incremental");
+	assert.equal(secondSummary.target.previous_head_commit, firstHead);
+	assert.deepEqual(secondSummary.target.roles, ["security", "quality"]);
+	assert.deepEqual(
+		secondSummary.target.changed_files.map((f: { path: string }) => f.path),
+		["b.txt"],
+	);
+	assert.equal(secondSummary.target.shared_diff_truncated, true);
+	const diffTxt = fs.readFileSync(path.join(root, ".reviews/diff.txt"), "utf8");
+	assert.match(diffTxt, /省略しました/);
+	// UTF-8 境界で壊れた置換文字（U+FFFD）が入っていないこと。
+	assert.equal(diffTxt.includes("\uFFFD"), false);
+
+	// --roles で絞った結果でも Judge が整合検証を通過すること。
+	const previousCwd = process.cwd();
+	const previousOrig = process.env.MISE_ORIGINAL_CWD;
+	process.env.MISE_ORIGINAL_CWD = root;
+	Object.assign(process.env, env);
+	try {
+		const judged = await runJudge();
+		assert.equal(judged.decisions.length, 1);
+		assert.equal(judged.decisions[0].verdict, "accepted");
+	} finally {
+		if (previousOrig === undefined) delete process.env.MISE_ORIGINAL_CWD;
+		else process.env.MISE_ORIGINAL_CWD = previousOrig;
+		process.chdir(previousCwd);
+	}
+
+	// MDW_REVIEW_DIFF_MAX_BYTES=0 では diff.txt を作らず、--since でも増分実行できる。
+	await runReview({
+		baseRef: "main",
+		headRef: "HEAD",
+		cwd: root,
+		roles: "quality",
+		since: firstHead,
+		env: { ...env, MDW_REVIEW_DIFF_MAX_BYTES: "0" },
+	});
+	assert.equal(fs.existsSync(path.join(root, ".reviews/diff.txt")), false);
+
+	// 異常系: --incremental と --since 併用、不正 --since、祖先でない --since、増分差分 0 件。
+	await assert.rejects(
+		runReview({ cwd: root, incremental: true, since: firstHead, env }),
+		/同時に指定できません/,
+	);
+	await assert.rejects(runReview({ cwd: root, since: "-bad", env }), /--since/);
+	await assert.rejects(
+		runReview({ cwd: root, since: "HEAD", env }),
+		/増分レビュー対象の差分がありません/,
+	);
+
+	// 祖先でないコミット（別ブランチのコミット）を --since に渡した場合は拒否する。
+	command("git", ["switch", "-c", "other-branch", "main"], { cwd: root });
+	fs.writeFileSync(path.join(root, "other.txt"), "other\n");
+	command("git", ["add", "other.txt"], { cwd: root });
+	command("git", ["commit", "-m", "chore: other"], { cwd: root });
+	const otherCommit = command("git", ["rev-parse", "HEAD"], { cwd: root });
+	command("git", ["switch", "feat/inc"], { cwd: root });
+	await assert.rejects(
+		runReview({ cwd: root, since: otherCommit, env }),
+		/祖先ではないため/,
+	);
+
+	// 壊れた前回 merged.json がある場合の --incremental は明示エラー。
+	fs.writeFileSync(path.join(root, ".reviews/merged.json"), "{broken");
+	await assert.rejects(
+		runReview({ cwd: root, incremental: true, env }),
+		/読み取れないため/,
 	);
 });

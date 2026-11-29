@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { AgentClient } from "./agent-client.mts";
-import { roles as reviewRoles, validateReview } from "./review-data.mts";
+import { parseReviewRoles, validateReview } from "./review-data.mts";
 import { ReviewWorkspace } from "./review-workspace.mts";
 
 const verdicts = ["accepted", "rejected", "insufficient_evidence", "duplicate"];
@@ -33,7 +33,12 @@ const isCommit = (id) =>
 function readReviewInput(workspace: ReviewWorkspace) {
 	const target = workspace.read("manifest.json");
 	const summary = workspace.read("merged.json");
-	const roles = Object.keys(reviewRoles);
+	let roles: string[];
+	try {
+		roles = parseReviewRoles(target?.roles);
+	} catch {
+		throw new Error("集約済みのレビューが現在の対象と一致しません。");
+	}
 	if (
 		!target ||
 		typeof target.run_id !== "string" ||
