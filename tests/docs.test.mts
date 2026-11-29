@@ -249,9 +249,7 @@ test("docs/specs と testent の異常系・境界値・トラバーサル・UTF
 			JSON.stringify({ id: "SPEC-A", type: "spec", title: "A", extra: 1 }),
 			"---",
 			"",
-			"[[SPEC-MISSING]]",
 			`- ${teTag("A-001")}`,
-			`- ${teTag("A-002")}`,
 			"",
 		].join("\n"),
 	);
@@ -263,6 +261,7 @@ test("docs/specs と testent の異常系・境界値・トラバーサル・UTF
 			JSON.stringify({ id: "SPEC-B", type: "spec", title: "B" }),
 			"---",
 			"",
+			"[[SPEC-MISSING]]",
 			`- ${teTag("B-001")}`,
 			`- ${teTag("B-001")}`,
 			"",
@@ -284,6 +283,7 @@ test("docs/specs と testent の異常系・境界値・トラバーサル・UTF
 		.errors.map((e: { message: string }) => e.message)
 		.join("\n");
 	assert.match(messages, /未知の項目/);
+	assert.match(messages, /参照先/);
 	assert.match(messages, /testent ID が重複/);
 	assert.match(messages, /テストに紐づいていない testent ID/);
 	assert.match(messages, /孤児 testent ID/);

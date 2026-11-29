@@ -278,8 +278,15 @@ export function saveSpecDocument({
 			"spec を作成するには --path で保存先（docs/specs/ 配下の相対パス）を指定してください",
 		);
 	}
-	const { fullPath, relativeSpecPath } = resolveSafeSpecPath(specPath);
-	const resolvedId = id ? id.trim() : deriveSpecId(relativeSpecPath);
+	let fullPath: string;
+	let relativeSpecPath: string;
+	let resolvedId: string;
+	try {
+		({ fullPath, relativeSpecPath } = resolveSafeSpecPath(specPath));
+		resolvedId = id ? id.trim() : deriveSpecId(relativeSpecPath);
+	} catch (exc) {
+		return error(exc.message);
+	}
 	if (!specIdPattern.test(resolvedId)) {
 		return error(
 			"--id は SPEC-MOVEMENT の形式（英大文字・数字・ハイフン）で指定してください",
