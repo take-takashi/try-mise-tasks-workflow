@@ -259,6 +259,8 @@ mise run mdw:worktree:new "パスキー認証を追加する"
 
 ```sh
 mise run mdw:worktree:cleanup /絶対パス/.worktree/feat-passkey-login
+mise run mdw:worktree:cleanup --clean-reviews /絶対パス/.worktree/feat-passkey-login
+mise run mdw:worktree:cleanup --clean-ignored .reviews,node_modules,apps/client/dist /絶対パス/.worktree/feat-passkey-login
 ```
 
-クリーンアップは未コミット、未追跡、Git が無視するファイルがないことを確認します。通常マージは Git の履歴で確認し、squash merge は `gh` CLI で取得したマージ済み PR と差分を照合します。差分が一致しない場合など、マージ済みと確認できないときは削除しません。タスクはコミット、プッシュ、PR の作成、マージを行いません。親シェルのカレントディレクトリは変更できないため、対象の外から実行してください。
+クリーンアップは未コミット、未追跡、Git が無視するファイルがないことを確認し、該当ファイルがある場合は種別ごとのパス一覧を表示して停止します。既定では一切のファイルを自動削除しませんが、環境変数 `MDW_WORKTREE_CLEANUP_IGNORED`（カンマ区切り、セグメント単位の `*` に対応）や `--clean-ignored <paths>` / `--clean-reviews` を明示指定した場合に限り、マージ済み確認の後に「許可リストに一致し、かつ Git が無視対象と判定したパス」だけを安全に掃除してから削除します（未マージ時・未追跡や未許可の無視ファイル残存時・シンボリックリンク経由は削除せず停止します）。`--dry-run` を付けると削除を実行せずに確認結果と掃除予定パスだけを表示できます。通常マージは Git の履歴で確認し、squash merge は `gh` CLI で取得したマージ済み PR と差分を照合します。差分が一致しない場合など、マージ済みと確認できないときは削除しません。タスクはコミット、プッシュ、PR の作成、マージを行いません。親シェルのカレントディレクトリは変更できないため、対象の外から実行してください。

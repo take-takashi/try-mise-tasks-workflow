@@ -292,19 +292,276 @@ export function resolveCleanupTarget({ target, cwd, root, items }) {
 }
 
 function isWorktreeDirty(target) {
-	return Boolean(
-		git(["status", "--porcelain", "--untracked-files=all", "--ignored"], {
-			cwd: target,
-		}),
+	const status = inspectWorktreeStatus(target);
+	return (
+		status.uncommitted.length > 0 ||
+		status.untracked.length > 0 ||
+		status.ignored.length > 0
 	);
 }
 
-export function getCleanHead(target) {
-	if (isWorktreeDirty(target))
+const maxStatusDisplayItems = 20;
+
+function hasControlChar(value: string) {
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+function normalizeCleanIgnoredPattern(raw: string) {
+	const trimmed = raw.trim();
+	if (!trimmed) {
 		throw new Error(
-			"対象に未コミット、未追跡、または無視されたファイルがあります。",
+			"掃除対象の無視パスに空の項目は指定できません。カンマ区切りで相対パスを指定してください。",
 		);
-	return git(["rev-parse", "HEAD"], { cwd: target });
+	}
+	if (hasControlChar(trimmed)) {
+		throw new Error(`掃除対象の無視パスに制御文字は使用できません: ${raw}`);
+	}
+	if (trimmed.includes("\\") || path.posix.isAbsolute(trimmed)) {
+		throw new Error(
+			`掃除対象の無視パスには worktree 内の相対パスを指定してください: ${trimmed}`,
+		);
+	}
+	const stripped = trimmed.replace(/\/+$/, "");
+	if (!stripped) {
+		throw new Error(
+			`掃除対象の無視パスには worktree 内の相対パスを指定してください: ${trimmed}`,
+		);
+	}
+	const segments = stripped.split("/");
+	if (
+		segments.some(
+			(segment) =>
+				!segment ||
+				segment === "." ||
+				segment === ".." ||
+				segment === ".git" ||
+				segment.includes("**") ||
+				(segment.includes("*") && segment !== "*"),
+		)
+	) {
+		throw new Error(
+			`掃除対象の無視パスが不正です（.. / .git / 部分ワイルドカードは指定できません）: ${trimmed}`,
+		);
+	}
+	if (segments.every((segment) => segment === "*")) {
+		throw new Error(
+			`掃除対象の無視パスにワイルドカードのみの指定はできません: ${trimmed}`,
+		);
+	}
+	return stripped;
+}
+
+export function resolveCleanIgnoredPaths({
+	cleanIgnored,
+	cleanReviews = false,
+	env = process.env,
+}: {
+	cleanIgnored?: string;
+	cleanReviews?: boolean;
+	env?: NodeJS.ProcessEnv;
+} = {}) {
+	const patterns: string[] = [];
+	if (cleanIgnored !== undefined && cleanIgnored !== null) {
+		if (typeof cleanIgnored !== "string" || !cleanIgnored.trim()) {
+			throw new Error(
+				"--clean-ignored にはカンマ区切りで 1 件以上の相対パスを指定してください。",
+			);
+		}
+		for (const part of cleanIgnored.split(",")) {
+			patterns.push(normalizeCleanIgnoredPattern(part));
+		}
+	} else if (
+		typeof env.MDW_WORKTREE_CLEANUP_IGNORED === "string" &&
+		env.MDW_WORKTREE_CLEANUP_IGNORED.trim() !== ""
+	) {
+		for (const part of env.MDW_WORKTREE_CLEANUP_IGNORED.split(",")) {
+			patterns.push(normalizeCleanIgnoredPattern(part));
+		}
+	}
+	if (cleanReviews) {
+		patterns.push(".reviews");
+	}
+	return [...new Set(patterns)];
+}
+
+function matchesCleanIgnoredPattern(relativePath: string, pattern: string) {
+	const normalized = relativePath.replace(/\/+$/, "");
+	const pathSegments = normalized.split("/");
+	const patternSegments = pattern.split("/");
+	if (pathSegments.length < patternSegments.length) return false;
+	return patternSegments.every(
+		(segment, index) => segment === "*" || segment === pathSegments[index],
+	);
+}
+
+export function inspectWorktreeStatus(target: string) {
+	const stdout = command(
+		[
+			"git",
+			"status",
+			"--porcelain",
+			"-z",
+			"--no-renames",
+			"--untracked-files=normal",
+			"--ignored=matching",
+		],
+		{ cwd: target },
+	).stdout;
+	const uncommitted: string[] = [];
+	const untracked: string[] = [];
+	const ignored: string[] = [];
+	const entries = stdout.split("\0");
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry) continue;
+		const statusCode = entry.slice(0, 2);
+		const filePath = entry.slice(3);
+		if (!filePath) continue;
+		if (statusCode === "!!") {
+			ignored.push(filePath);
+		} else if (statusCode === "??") {
+			untracked.push(filePath);
+		} else {
+			uncommitted.push(filePath);
+			if (
+				statusCode[0] === "R" ||
+				statusCode[0] === "C" ||
+				statusCode[1] === "R" ||
+				statusCode[1] === "C"
+			) {
+				index++;
+			}
+		}
+	}
+	return { uncommitted, untracked, ignored };
+}
+
+function formatStatusCategory(label: string, items: string[]) {
+	if (!items.length) return null;
+	const displayed = items.slice(0, maxStatusDisplayItems);
+	const remaining = items.length - displayed.length;
+	const suffix = remaining > 0 ? `, ... 他 ${remaining} 件` : "";
+	return `- ${label}（${items.length} 件）: ${displayed.join(", ")}${suffix}`;
+}
+
+export function formatDirtyStatusMessage({
+	uncommitted,
+	untracked,
+	ignored,
+}: {
+	uncommitted: string[];
+	untracked: string[];
+	ignored: string[];
+}) {
+	const details = [
+		formatStatusCategory("未コミット", uncommitted),
+		formatStatusCategory("未追跡", untracked),
+		formatStatusCategory("無視対象", ignored),
+	].filter(Boolean);
+	return [
+		"対象に未コミット、未追跡、または無視されたファイルがあります。",
+		...details,
+	].join("\n");
+}
+
+function assertSafeIgnoredEntry(worktreePath: string, relativePath: string) {
+	const realRoot = fs.realpathSync(worktreePath);
+	const normalized = relativePath.replace(/\/+$/, "");
+	const segments = normalized.split("/").filter(Boolean);
+	if (
+		!segments.length ||
+		segments.some(
+			(segment) => segment === "." || segment === ".." || segment === ".git",
+		)
+	) {
+		throw new Error(`安全な掃除対象ではありません: ${relativePath}`);
+	}
+	let current = realRoot;
+	for (const segment of segments) {
+		current = path.join(current, segment);
+		let stats: fs.Stats;
+		try {
+			stats = fs.lstatSync(current);
+		} catch (error) {
+			if (error?.code === "ENOENT") return null;
+			throw error;
+		}
+		if (stats.isSymbolicLink()) {
+			throw new Error(
+				`シンボリックリンクを含むパスは掃除できません: ${relativePath}`,
+			);
+		}
+		const rel = path.relative(realRoot, current);
+		if (
+			!rel ||
+			rel === ".." ||
+			rel.startsWith(`..${path.sep}`) ||
+			path.isAbsolute(rel)
+		) {
+			throw new Error(`worktree 外のパスは掃除できません: ${relativePath}`);
+		}
+	}
+	return current;
+}
+
+export function getCleanHead(
+	target: string,
+	allowedIgnoredPatterns: string[] = [],
+) {
+	const status = inspectWorktreeStatus(target);
+	const cleanableIgnored: string[] = [];
+	const blockedIgnored: string[] = [];
+	for (const item of status.ignored) {
+		if (
+			allowedIgnoredPatterns.some((pattern) =>
+				matchesCleanIgnoredPattern(item, pattern),
+			)
+		) {
+			assertSafeIgnoredEntry(target, item);
+			cleanableIgnored.push(item);
+		} else {
+			blockedIgnored.push(item);
+		}
+	}
+	if (
+		status.uncommitted.length > 0 ||
+		status.untracked.length > 0 ||
+		blockedIgnored.length > 0
+	) {
+		throw new Error(
+			formatDirtyStatusMessage({
+				uncommitted: status.uncommitted,
+				untracked: status.untracked,
+				ignored: blockedIgnored,
+			}),
+		);
+	}
+	const head = git(["rev-parse", "HEAD"], { cwd: target });
+	return { head, cleanableIgnored };
+}
+
+export function cleanAllowedIgnoredPaths(
+	target: string,
+	head: string,
+	allowedIgnoredPatterns: string[],
+) {
+	if (!allowedIgnoredPatterns.length) return [];
+	if (git(["rev-parse", "HEAD"], { cwd: target }) !== head) {
+		throw new Error("対象が確認中に変更されました。");
+	}
+	const { cleanableIgnored } = getCleanHead(target, allowedIgnoredPatterns);
+	const cleaned: string[] = [];
+	for (const item of cleanableIgnored) {
+		const safePath = assertSafeIgnoredEntry(target, item);
+		if (!safePath) continue;
+		fs.rmSync(safePath, { recursive: true, force: false });
+		cleaned.push(item);
+	}
+	return cleaned;
 }
 
 export function assertMerged(root, { branch }, head, { base, remote }) {
@@ -317,7 +574,12 @@ export function assertMerged(root, { branch }, head, { base, remote }) {
 		throw new Error("対象のコミットが main にマージ済みと確認できません。");
 }
 
-export function removeWorktree(root, { branch, path: resolved }, head) {
+export function removeWorktree(
+	root,
+	{ branch, path: resolved },
+	head,
+	cleanedIgnored: string[] = [],
+) {
 	if (
 		git(["rev-parse", "HEAD"], { cwd: resolved }) !== head ||
 		isWorktreeDirty(resolved)
@@ -333,5 +595,11 @@ export function removeWorktree(root, { branch, path: resolved }, head) {
 			`worktree は削除しましたが、ブランチは削除できませんでした: ${error.message}`,
 		);
 	}
-	return { branch, path: resolved, head_commit: head, removed: true };
+	return {
+		branch,
+		path: resolved,
+		head_commit: head,
+		cleaned_ignored: cleanedIgnored,
+		removed: true,
+	};
 }
