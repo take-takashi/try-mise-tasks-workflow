@@ -28,6 +28,9 @@
 | 「Draft PR を本番 PR にして」                              | `mise run mdw:pr:ready --pr <URL>` を実行し、Draft PR を Ready for review へ切り替える。                                                                                    |
 | 「PR をマージして」                                        | `mise run mdw:pr:merge --pr <URL> [--method squash\|merge\|rebase]` を実行する（`--method` 省略時は `MDW_PR_MERGE_METHOD` を使用し、ローカル worktree は変更しない）。      |
 | 「マージ済みの worktree を整理して」                       | 対象の外から `mise run mdw:worktree:cleanup <path>` を実行する。                                                                                                            |
+| 「Issue に着手して（トリアージ＋worktree 作成）」          | `mise run mdw:start --issue <n>` を実行し、難易度ティアと作成された worktree の `path` を取得する。                                                                         |
+| 「変更を提出してレビューまで回して」                       | `mise run mdw:submit --title "..." --issue <n> [--tier <tier>] <files...>` で `docs:validate` → コミット → Draft PR → レビュー →（指摘あり時）Judge・投稿を一括実行する。   |
+| 「PR をマージして後片付けまで終わらせて」                  | 親チェックアウトから `mise run mdw:ship --pr <URL> [--method squash] <worktree>` で本番化 → マージ → `main` 最新化 → `cleanup --clean-reviews` を一括実行する。             |
 
 利用できるタスクは `mise tasks ls --json` で確認できます。引数が不明な場合は、対象タスクの `--help` を読んでください。タスクはコピー元の絶対パスではなく、対象プロジェクトの mise から実行してください。
 

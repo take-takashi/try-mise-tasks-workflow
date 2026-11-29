@@ -43,18 +43,19 @@ export function cleanupWorktree({
 		env,
 	});
 	// 親のチェックアウトの場所と、登録済みの worktree を調べる。
-	const { root, items } = repository(cwd);
+	const { root, items } = repository(cwd, { env });
 	// 指定されたパスが .worktree/ 内の作業場所であることを確認する。
 	const worktree = resolveCleanupTarget({ target, cwd, root, items });
 	// 未コミットの変更や未許可の未追跡・無視対象ファイルがないことを確かめ、先端のコミットを取得する。
 	const { head, cleanableIgnored } = getCleanHead(
 		worktree.path,
 		allowedIgnored,
+		{ env },
 	);
 	// main を fast-forward できる場合は更新し、マージの判定に使うコミットを決める。
-	const main = updateMain(root, items);
+	const main = updateMain(root, items, { env });
 	// 対象のコミットが Git の履歴またはマージ済みの PR から確認できるかを調べる。
-	assertMerged(root, worktree, head, main);
+	assertMerged(root, worktree, head, main, { env });
 	// --dry-run の場合は生成物も worktree も削除せず、確認結果と掃除予定パスだけを返す。
 	if (dryRun) {
 		return {
@@ -71,9 +72,10 @@ export function cleanupWorktree({
 		worktree.path,
 		head,
 		allowedIgnored,
+		{ env },
 	);
 	// 確認後に対象が変わっていなければ、worktree とローカルブランチを削除する。
-	return removeWorktree(root, worktree, head, cleanedIgnored);
+	return removeWorktree(root, worktree, head, cleanedIgnored, { env });
 }
 
 // タスクファイルを実行したときに処理を始める。import では作業場所を変更しない。

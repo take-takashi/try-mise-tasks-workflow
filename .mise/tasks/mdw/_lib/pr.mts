@@ -98,11 +98,7 @@ export async function verifyPullRequestMatchesOrigin(
 	return originRepo;
 }
 
-export async function resolvePrCreateContext({
-	base = "main",
-	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
-	env = process.env,
-} = {}) {
+export function validateBaseBranch(base: unknown) {
 	if (
 		typeof base !== "string" ||
 		!base.trim() ||
@@ -111,7 +107,15 @@ export async function resolvePrCreateContext({
 	) {
 		throw new Error("--base に有効なベースブランチ名を指定してください。");
 	}
-	const baseBranch = base.trim();
+	return base.trim();
+}
+
+export async function resolvePrCreateContext({
+	base = "main",
+	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
+	env = process.env,
+} = {}) {
+	const baseBranch = validateBaseBranch(base);
 
 	const root = (
 		await runGit(["rev-parse", "--show-toplevel"], { cwd, env })
