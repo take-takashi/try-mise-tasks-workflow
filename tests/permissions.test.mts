@@ -53,6 +53,9 @@ test("公開タスクだけが実行権限を持つ", {
 		"mdw/review/reply.mts",
 		"mdw/review/fix.mts",
 		"mdw/triage.mts",
+		"mdw/start.mts",
+		"mdw/submit.mts",
+		"mdw/ship.mts",
 	]) {
 		assert.notEqual(fs.statSync(path.join(root, file)).mode & 0o111, 0, file);
 	}

@@ -254,6 +254,20 @@ mise run mdw:pr:merge --pr https://github.com/OWNER/REPO/pull/123 --method squas
 - `mdw:pr:merge` は `--method <squash|merge|rebase>` または環境変数 `MDW_PR_MERGE_METHOD` の順でマージ方式を解決し、GitHub REST API 経由でマージします（どちらも未指定の場合は明示指定を促してエラーになります）。現在の作業リポジトリの `origin` と異なるリポジトリの PR や Draft PR は拒否します。ローカルのブランチや worktree は変更しないため、マージ後の後片付けは `mdw:worktree:cleanup` で行ってください。
 - いずれのタスクも `--dry-run` で外部書き込みを行わずに計画を確認できます。
 
+## 一連のワークフローをまとめて実行する（`mdw:start` / `mdw:submit` / `mdw:ship`）
+
+定型フェーズを 1 コマンドで実行するための合成タスクも用意しています。
+
+```sh
+mise run mdw:start --issue 52
+mise run mdw:submit --title "feat(mdw): ..." --issue 52 --tier low path/to/file1 path/to/file2
+mise run mdw:ship --pr https://github.com/OWNER/REPO/pull/123 --method squash /絶対パス/.worktree/feat-52-...
+```
+
+- `mdw:start` は `mdw:triage` による難易度判定と `mdw:worktree:new` による worktree 作成を連続実行します（`--skip-triage` でトリアージ省略、`--dry-run` 対応）。
+- `mdw:submit` は `.mise/tasks/docs/validate.mts` と `docs/` がある場合は先に `docs:validate` を実行し（`--no-docs-validate` でスキップ可）、`mdw:commit` → `mdw:pr:create --draft`（`--no-draft` で通常 PR）→ `mdw:review` →（指摘が 1 件以上あれば `mdw:review:judge` → 採用分を `mdw:review:post`）までを一括で進めます。
+- `mdw:ship` は親チェックアウトから `mdw:pr:ready` → `mdw:pr:merge` → 親 `main` の `git pull --ff-only` → `mdw:worktree:cleanup`（既定で `.reviews/` 掃除を有効、`--no-clean-reviews` で無効化）を一括実行します。途中のマージ等で失敗した場合は後続の `cleanup` を実行しません。
+
 ## 作業用 worktree
 
 リポジトリの変更は、作業ごとに `.worktree/` 内の worktree で進めます。作業中の AI はブランチ名を決め、次のタスクを呼び出します。
