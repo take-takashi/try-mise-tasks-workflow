@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+	formatDirtyStatusMessage,
+	resolveCleanIgnoredPaths,
+} from "../.mise/tasks/mdw/_lib/worktree.mts";
 import { cleanupWorktree } from "../.mise/tasks/mdw/worktree/cleanup.mts";
 import { createWorktree } from "../.mise/tasks/mdw/worktree/new.mts";
 
@@ -306,4 +310,211 @@ test("squash マージ後に追加されたコミットは削除しない", asyn
 	} finally {
 		process.env.PATH = previousPath;
 	}
+});
+
+test("dirty 停止時に種別ごとのパス一覧と件数上限省略を表示し、空白・非 ASCII パスも扱う", async (t) => {
+	const { root } = fixture(t);
+	const item = await createWorktree({ cwd: root, branch: "feat/dirty-report" });
+	commit(item.path, "feature", "feature\n");
+	run(["git", "merge", "--no-ff", item.branch, "-m", "merge"], root);
+
+	// 未コミット・未追跡（空白・日本語あり）・無視対象を同時に作る。
+	fs.writeFileSync(path.join(item.path, "readme"), "modified\n");
+	fs.writeFileSync(path.join(item.path, "メモ file.txt"), "untracked\n");
+	fs.writeFileSync(path.join(item.path, "ignored.txt"), "ignored\n");
+	fs.mkdirSync(path.join(item.path, ".reviews"), { recursive: true });
+	fs.writeFileSync(
+		path.join(item.path, ".reviews/.gitignore"),
+		"# Created by MDW\n*\n",
+	);
+	fs.writeFileSync(path.join(item.path, ".reviews/merged.json"), "{}\n");
+
+	assert.throws(
+		() => cleanupWorktree({ cwd: root, target: item.path }),
+		(error: Error) => {
+			assert.match(error.message, /未コミット（1 件）: readme/);
+			assert.match(error.message, /未追跡（1 件）: メモ file\.txt/);
+			assert.match(error.message, /無視対象（\d+ 件）:.*ignored\.txt/);
+			assert.match(error.message, /\.reviews/);
+			return true;
+		},
+	);
+
+	// 25 件のパスがある場合は 20 件で切り詰め「... 他 5 件」を表示する。
+	const many = Array.from({ length: 25 }, (_, i) => `file-${i + 1}.txt`);
+	const msg = formatDirtyStatusMessage({
+		uncommitted: [],
+		untracked: many,
+		ignored: [],
+	});
+	assert.match(msg, /未追跡（25 件）:/);
+	assert.match(msg, /\.\.\. 他 5 件/);
+});
+
+test("明示許可した ignored 生成物（.reviews・node_modules・ネスト・ワイルドカード）をマージ済み確認後に掃除できる", async (t) => {
+	const { root } = fixture(t);
+	fs.appendFileSync(
+		path.join(root, ".gitignore"),
+		"node_modules/\napps/client/dist/\npackages/*/dist/\n.env.local\n",
+	);
+	run(["git", "add", ".gitignore"], root);
+	run(["git", "commit", "-m", "update gitignore"], root);
+	run(["git", "push", "origin", "main"], root);
+
+	const item = await createWorktree({
+		cwd: root,
+		branch: "feat/clean-artifacts",
+	});
+	commit(item.path, "feature", "feature\n");
+
+	// 生成物を作る（.reviews は自己無視 .gitignore 形式）。
+	fs.mkdirSync(path.join(item.path, ".reviews"), { recursive: true });
+	fs.writeFileSync(
+		path.join(item.path, ".reviews/.gitignore"),
+		"# Created by MDW\n*\n",
+	);
+	fs.writeFileSync(path.join(item.path, ".reviews/merged.json"), "{}\n");
+	fs.mkdirSync(path.join(item.path, "node_modules/pkg"), { recursive: true });
+	fs.writeFileSync(path.join(item.path, "node_modules/pkg/index.js"), "1\n");
+	fs.mkdirSync(path.join(item.path, "apps/client/dist"), { recursive: true });
+	fs.writeFileSync(path.join(item.path, "apps/client/dist/app.js"), "2\n");
+	fs.mkdirSync(path.join(item.path, "packages/ui/dist"), { recursive: true });
+	fs.writeFileSync(path.join(item.path, "packages/ui/dist/ui.js"), "3\n");
+
+	const allowEnv = {
+		...process.env,
+		MDW_WORKTREE_CLEANUP_IGNORED:
+			"node_modules,apps/client/dist,packages/*/dist,nonexistent-dir",
+	};
+
+	// 未マージ時は掃除オプションがあっても生成物を削除せずエラーになる。
+	assert.throws(
+		() =>
+			cleanupWorktree({
+				cwd: root,
+				target: item.path,
+				cleanReviews: true,
+				env: allowEnv,
+			}),
+		/マージ済み/,
+	);
+	assert.equal(
+		fs.existsSync(path.join(item.path, ".reviews/merged.json")),
+		true,
+	);
+	assert.equal(
+		fs.existsSync(path.join(item.path, "node_modules/pkg/index.js")),
+		true,
+	);
+
+	// マージ後、未許可の .env.local が残っている場合は許可済み生成物も含めて削除しない。
+	run(["git", "merge", "--no-ff", item.branch, "-m", "merge"], root);
+	fs.writeFileSync(path.join(item.path, ".env.local"), "SECRET=1\n");
+	assert.throws(
+		() =>
+			cleanupWorktree({
+				cwd: root,
+				target: item.path,
+				cleanReviews: true,
+				env: allowEnv,
+			}),
+		/\.env\.local/,
+	);
+	assert.equal(fs.existsSync(path.join(item.path, ".env.local")), true);
+	assert.equal(
+		fs.existsSync(path.join(item.path, ".reviews/merged.json")),
+		true,
+	);
+	fs.rmSync(path.join(item.path, ".env.local"));
+
+	// --dry-run では削除せず掃除予定パスを返す。
+	const dry = cleanupWorktree({
+		cwd: root,
+		target: item.path,
+		cleanReviews: true,
+		dryRun: true,
+		env: allowEnv,
+	});
+	assert.equal(dry.removed, false);
+	assert.equal(dry.dry_run, true);
+	assert.ok(dry.cleaned_ignored.length >= 4);
+	assert.equal(
+		fs.existsSync(path.join(item.path, ".reviews/merged.json")),
+		true,
+	);
+
+	// mise CLI 経由（--clean-reviews + MDW_WORKTREE_CLEANUP_IGNORED）で正常に掃除＆削除できる。
+	const cleaned = JSON.parse(
+		run(
+			["mise", "run", "mdw:worktree:cleanup", "--clean-reviews", item.path],
+			root,
+			{
+				env: {
+					...allowEnv,
+					MISE_TRUSTED_CONFIG_PATHS: root,
+				},
+			},
+		),
+	);
+	assert.equal(cleaned.removed, true);
+	assert.ok(cleaned.cleaned_ignored.length >= 4);
+	assert.equal(fs.existsSync(item.path), false);
+});
+
+test("不正な掃除パス指定およびシンボリックリンク経由の削除を拒否する", async (t) => {
+	const { temp, root } = fixture(t);
+	fs.appendFileSync(path.join(root, ".gitignore"), "linkdir\nlinked-parent\n");
+	run(["git", "add", ".gitignore"], root);
+	run(["git", "commit", "-m", "ignore symlink targets"], root);
+	run(["git", "push", "origin", "main"], root);
+
+	// resolveCleanIgnoredPaths の異常系。
+	for (const bad of [
+		"../outside",
+		"/abs/path",
+		".git",
+		".git/hooks",
+		"*",
+		"packages/**/dist",
+		"dist*",
+		".reviews,",
+		"bad\u0007path",
+	]) {
+		assert.throws(() => resolveCleanIgnoredPaths({ cleanIgnored: bad }));
+	}
+	assert.throws(
+		() =>
+			resolveCleanIgnoredPaths({
+				cleanIgnored: "",
+				env: { MDW_WORKTREE_CLEANUP_IGNORED: ".reviews" },
+			}),
+		/--clean-ignored/,
+	);
+
+	// シンボリックリンクを無視対象ディレクトリとして置いた場合、リンク先を消さず拒否する。
+	const outsideDir = path.join(temp, "outside-secret");
+	fs.mkdirSync(outsideDir);
+	fs.writeFileSync(path.join(outsideDir, "keep.txt"), "important\n");
+
+	const item = await createWorktree({
+		cwd: root,
+		branch: "feat/symlink-guard",
+	});
+	commit(item.path, "feature", "feature\n");
+	run(["git", "merge", "--no-ff", item.branch, "-m", "merge"], root);
+	fs.symlinkSync(outsideDir, path.join(item.path, "linkdir"));
+
+	assert.throws(
+		() =>
+			cleanupWorktree({
+				cwd: root,
+				target: item.path,
+				cleanIgnored: "linkdir",
+			}),
+		/シンボリックリンク/,
+	);
+	assert.equal(
+		fs.readFileSync(path.join(outsideDir, "keep.txt"), "utf8"),
+		"important\n",
+	);
 });

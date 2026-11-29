@@ -109,9 +109,10 @@ mise run mdw:worktree:new --branch feat/example-change
 
 ```sh
 mise run mdw:worktree:cleanup /絶対パス/.worktree/feat-example-change
+mise run mdw:worktree:cleanup --clean-reviews /絶対パス/.worktree/feat-example-change
 ```
 
-未マージや未コミットの変更がある場合は、worktree を残してください。レビューなどで生成したファイルも確認し、ユーザーの変更を消さないでください。クリーンアップタスク自体はコミット、プッシュ、PR の作成、マージを行いません。
+未マージや未コミットの変更がある場合は、worktree を残してください。未コミット・未追跡・無視対象ファイルが残っている場合は種別ごとのパス一覧を表示して停止します。`.reviews/` や `node_modules/` などの生成物をマージ済み確認後に掃除したい場合は、`--clean-reviews`・`--clean-ignored <paths>`・環境変数 `MDW_WORKTREE_CLEANUP_IGNORED` で明示指定できます（`--dry-run` で事前確認も可能です）。クリーンアップタスク自体はコミット、プッシュ、PR の作成、マージを行いません。
 
 ## 別のプロジェクトへ導入する
 
