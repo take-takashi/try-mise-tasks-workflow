@@ -114,6 +114,18 @@ mise run mdw:review:fix --pr https://github.com/OWNER/REPO/pull/123 --verify "mi
 
 `mdw:review:fix` は対象 PR・ローカル worktree・ブランチ・HEAD・`origin` リモートの一致を確認したうえで未解決スレッドを取得し、投稿者権限が `OWNER` / `MEMBER` / `COLLABORATOR` のみかつ保護対象パス（`.git`・`.github`・`.mdw`・`mise*.toml`・`.env*` など）以外のスレッドに絞って、`AgentClient`（設定は `MDW_REVIEW_FIX_*` → `MDW_REVIEW_*` → `MDW_DEFAULT_*`、プロンプトは `.mise/tasks/mdw/prompts/review/fix.md`）による修正、`--verify`（または `MDW_REVIEW_FIX_VERIFY`）による検証、許可済み対象パスのみのステージ・コミット＆プッシュ、各スレッドへのインライン返信と（修正分のみ）resolve を最大 `--max-iterations` 回（1〜5、既定 1）自律実行します。AI の書き込み実行ではシェルや外部アクセスを禁止できるプロバイダー（`agy` または `claude`。`codex` は `workspace-write` がシェル実行を許可するため拒否）のみを許可し、`agy` は作業ツリー配下に読み書きを限定します。検証コマンドは秘密情報系の環境変数を除いて実行し、変更パスが `fixed` 対象スレッドのファイル集合に収まっていることを検証前に確認します（テスト・タスク・設定ファイルが変更された場合は自動検証を行わず人間へ引き渡します）。判断不能（`needs_human`）スレッドには保留理由を返信して未解決のまま残し、投稿者権限外や保護対象パスのスレッド・検証失敗・上限到達・プッシュ後の返信／resolve 部分失敗時は無理に resolve せず、`--issue` または PR 本文（`Closes #123` 等）・ブランチ名から特定した Issue へ `mdw:wait` ラベルを付与します（部分失敗時はプッシュ済みコミット SHA と失敗スレッド・復旧コマンドを JSON で出力したうえで終了コード 1 を返します。`--dry-run` で変更や外部書き込みを行わず計画確認できます）。
 
+## 難易度トリアージとモデルティア選択
+
+`mdw:triage` は軽量モデル（設定は `MDW_TRIAGE_*` → `MDW_DEFAULT_*`）を使って GitHub Issue（`--issue <number>`）またはテキスト（`--text <text>`）の難易度を `low` / `medium` / `high` の 3 段階で判定し、根拠とリスク領域を JSON で返します（`--dry-run` で AI CLI を呼ばずに計画確認できます）。
+
+```sh
+mise run mdw:triage --issue 47
+mise run mdw:triage --text "README の誤字を修正する"
+mise run mdw:review --base origin/main --head HEAD --tier low
+```
+
+`mdw:review` に `--tier <low|medium|high>` を渡すと、`.mdw/models.env` 等で定義した `MDW_TIER_<TIER>_<WORKFLOW>_<ROLE>_*` → `MDW_TIER_<TIER>_<WORKFLOW>_*` → `MDW_TIER_<TIER>_*` の順でモデル・エフォートを解決します。なお、Issue 時点で `low` と判定されても、実際の変更行数（既定 200 / 600 行、環境変数 `MDW_TIER_MEDIUM_LINES` / `MDW_TIER_HIGH_LINES`）・ファイル数（既定 6 / 15 件、`MDW_TIER_MEDIUM_FILES` / `MDW_TIER_HIGH_FILES`）・重要パス（`_lib/` や認証・権限・設定など、`MDW_TIER_MEDIUM_PATHS` / `MDW_TIER_HIGH_PATHS` で変更可）に触れている場合は安全側へ自動切り上げします（切り下げは行いません）。
+
 ## プロバイダーとモデルの設定
 
 `.mise/conf.d/mdw.toml`は`.mdw/models.env`と任意の`.mdw/models.local.env`を読み込みます（`mise run mdw:init`で自動配置できます。既定では既存ファイルを上書きせず、`--force`指定時のみ`.mise/conf.d/mdw.toml`と`.mdw/.gitignore`を更新し、`.mdw/models.env`は保護します）。共有してよい既定値は`.mdw/models.env`に置き、個人用の上書きはGit管理外の`.mdw/models.local.env`に置きます。`mise.local.toml`にも個人用の上書きを置けます。同じ環境変数については、miseが`conf.d/*.toml`を`mise.toml`や`mise.local.toml`より先に読み込み、envファイルも記述順に読み込むため、後のファイルが前の値を上書きします。dotenvの値は、miseを起動した環境に同じ変数がある場合も置き換えます。[envファイルの読み込み](https://mise.jdx.dev/environments/#env_._file)と[設定ファイルの優先順位](https://mise.jdx.dev/environments/#precedence)を参照してください。

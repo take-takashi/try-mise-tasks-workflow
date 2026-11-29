@@ -5,8 +5,9 @@
 //USAGE flag "--roles <csv>" help="実行するレビュー観点（カンマ区切り: security,architecture,quality）"
 //USAGE flag "--incremental" help="前回のレビュー済みコミットからの増分差分のみを対象にする"
 //USAGE flag "--since <ref>" help="指定したコミットからの増分差分を対象にする（--incremental と排他）"
+//USAGE flag "--tier <tier>" help="レビューに使用する難易度ティア（low / medium / high。差分規模や重要パスで自動切り上げあり）"
 
-import { AgentClient } from "./_lib/agent-client.mts";
+import { AgentClient, normalizeTier } from "./_lib/agent-client.mts";
 import { cli, isMainModule } from "./_lib/cli.mts";
 import {
 	parseReviewRoles,
@@ -29,24 +30,27 @@ export async function run(
 		roles?: string | string[] | null;
 		incremental?: boolean;
 		since?: string;
+		tier?: string | null;
 		env?: NodeJS.ProcessEnv;
 	} = {},
 ) {
-	// 実行対象のレビュー観点を検証し、正規化する。
+	// 実行対象のレビュー観点と難易度ティアを検証し、正規化する。
 	const selectedRoles = parseReviewRoles(options.roles);
-	// 実行する worktree と AI CLI の実行環境を用意する。
+	const requestedTier = normalizeTier(options.tier);
+	// 実行する worktree を確認し、選択された観点のプロンプトが揃っているか先に確認する。
 	const workspace = await ReviewWorkspace.discover(options.cwd);
+	validateReviewPrompts(selectedRoles);
+	// すべてのレビューが同じ差分を見るように、対象のコミット・変更ファイル・共有差分・実効ティアを固定する。
+	const manifest = await prepare(
+		{ ...options, roles: selectedRoles, tier: requestedTier },
+		workspace,
+	);
+	// 決定した実効ティアに基づいて AI CLI の実行環境を用意し、設定と認証を確認する。
 	const agent = new AgentClient({
 		cwd: workspace.root,
 		environment: options.env ?? process.env,
+		tier: manifest.tier?.effective_tier ?? null,
 	});
-	// 選択された観点のプロンプトが揃っているか先に確認する。
-	validateReviewPrompts(selectedRoles);
-	// すべてのレビューが同じ差分を見るように、対象のコミット・変更ファイル・共有差分を固定する。
-	const manifest = await prepare(
-		{ ...options, roles: selectedRoles },
-		workspace,
-	);
 	// 選択された観点に使う AI CLI の設定と認証を確認する。
 	await agent.check(selectedRoles);
 
@@ -95,6 +99,7 @@ if (isMainModule(import.meta)) {
 				roles: process.env.usage_roles,
 				incremental: process.env.usage_incremental === "true",
 				since: process.env.usage_since,
+				tier: process.env.usage_tier,
 			}),
 		{
 			usage: [
@@ -103,6 +108,7 @@ if (isMainModule(import.meta)) {
 				"usage_roles",
 				"usage_incremental",
 				"usage_since",
+				"usage_tier",
 			],
 		},
 	);

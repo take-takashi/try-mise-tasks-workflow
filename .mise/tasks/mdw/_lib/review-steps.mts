@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual, TextDecoder } from "node:util";
-import { AgentClient } from "./agent-client.mts";
+import { AgentClient, normalizeTier } from "./agent-client.mts";
 import { runCommand } from "./command.mts";
 import {
 	parseReviewRoles,
@@ -11,6 +11,7 @@ import {
 } from "./review-data.mts";
 import { ReviewWorkspace } from "./review-workspace.mts";
 import { review } from "./reviewer.mts";
+import { evaluateDiffTierFloor } from "./triage.mts";
 
 const commitHashPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -110,6 +111,7 @@ export async function prepare(
 		roles?: string | string[] | null;
 		incremental?: boolean;
 		since?: unknown;
+		tier?: string | null;
 		env?: NodeJS.ProcessEnv;
 	} = {},
 	workspace?: ReviewWorkspace,
@@ -144,7 +146,9 @@ export async function prepare(
 		sinceRef = options.since.trim();
 	}
 	const selectedRoles = parseReviewRoles(options.roles);
-	const diffMaxBytes = resolveDiffContextMaxBytes(options.env ?? process.env);
+	const requestedTier = normalizeTier(options.tier);
+	const env = options.env ?? process.env;
+	const diffMaxBytes = resolveDiffContextMaxBytes(env);
 
 	workspace ??= await ReviewWorkspace.discover(options.cwd);
 	const started = monotonicSeconds();
@@ -214,6 +218,7 @@ export async function prepare(
 		);
 	}
 	const files = [];
+	let totalChangedLines = 0;
 	for (let position = 0; position < diff.length; ) {
 		const end = diff.indexOf(0, position);
 		if (end < 0) throw new Error("Gitの変更ファイル一覧を読み取れません。");
@@ -224,15 +229,29 @@ export async function prepare(
 			second = entry.indexOf(9, first + 1);
 		if (first < 0 || second < 0 || second === entry.length - 1)
 			throw new Error("Gitの変更ファイル一覧を読み取れません。");
+		const addedText = entry.subarray(0, first).toString();
+		const deletedText = entry.subarray(first + 1, second).toString();
+		const binary = addedText === "-" && deletedText === "-";
+		if (!binary) {
+			totalChangedLines +=
+				(Number.parseInt(addedText, 10) || 0) +
+				(Number.parseInt(deletedText, 10) || 0);
+		}
 		const decoded = decodePath(entry.subarray(second + 1));
 		files.push({
 			path: decoded.path,
-			binary:
-				entry.subarray(0, first).toString() === "-" &&
-				entry.subarray(first + 1, second).toString() === "-",
+			binary,
 			path_encoding_error: decoded.path_encoding_error,
 		});
 	}
+	const tierDecision = requestedTier
+		? evaluateDiffTierFloor({
+				requestedTier,
+				changedFiles: files,
+				totalChangedLines,
+				env,
+			})
+		: null;
 
 	let sharedDiffTruncated = false;
 	let sharedText = "";
@@ -276,6 +295,7 @@ export async function prepare(
 		review_mode: reviewMode,
 		previous_head_commit: previousHead,
 		roles: selectedRoles,
+		tier: tierDecision,
 		shared_diff_truncated: sharedDiffTruncated,
 		changed_files: files,
 		started_monotonic: started,
