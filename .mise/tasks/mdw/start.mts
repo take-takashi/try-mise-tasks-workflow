@@ -71,6 +71,7 @@ export async function run({
 		branch,
 		task: branch ? undefined : taskText,
 		cwd,
+		env,
 	});
 	return {
 		dry_run: false,

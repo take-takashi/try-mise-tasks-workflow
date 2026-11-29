@@ -16,15 +16,25 @@ import {
 	validateBranchInput,
 } from "../_lib/worktree.mts";
 
-export async function createWorktree({ branch, task, cwd = origin() }) {
+export async function createWorktree({
+	branch,
+	task,
+	cwd = origin(),
+	env = process.env,
+}: {
+	branch?: string;
+	task?: string;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+} = {}) {
 	// ブランチ名と作業内容のどちらか一方が指定されたことを確認する。
 	validateBranchInput({ branch, task });
 	// 親のチェックアウトの場所と、登録済みの worktree を調べる。
-	const { root, items } = repository(cwd);
+	const { root, items } = repository(cwd, { env });
 	// 指定されたブランチ名を確認するか、作業内容から AI に名前を生成させる。
 	const requested = await resolveBranchName({ branch, task }, root);
 	// main を fast-forward できる場合は更新し、作業の基点を決める。
-	const { base, remote } = updateMain(root, items);
+	const { base, remote } = updateMain(root, items, { env });
 	// 既存のブランチや作業場所と重複しない名前とパスを選ぶ。
 	const destination = uniqueBranch(root, requested, remote);
 	// 選んだブランチと worktree を基点のコミットから作成する。

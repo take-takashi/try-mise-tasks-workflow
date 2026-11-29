@@ -130,6 +130,10 @@ export async function fetchGithubIssue(
 		title: data.title.trim(),
 		body: typeof data.body === "string" ? data.body : "",
 		url: typeof data.html_url === "string" ? data.html_url : null,
+		author_association:
+			typeof data.author_association === "string"
+				? data.author_association
+				: "NONE",
 	};
 }
 

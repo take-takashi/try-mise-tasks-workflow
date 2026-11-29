@@ -31,6 +31,7 @@
 | 「Issue に着手して（トリアージ＋worktree 作成）」          | `mise run mdw:start --issue <n>` を実行し、難易度ティアと作成された worktree の `path` を取得する。                                                                         |
 | 「変更を提出してレビューまで回して」                       | `mise run mdw:submit --title "..." --issue <n> [--tier <tier>] <files...>` で `docs:validate` → コミット → Draft PR → レビュー →（指摘あり時）Judge・投稿を一括実行する。   |
 | 「PR をマージして後片付けまで終わらせて」                  | 親チェックアウトから `mise run mdw:ship --pr <URL> [--method squash] <worktree>` で本番化 → マージ → `main` 最新化 → `cleanup --clean-reviews` を一括実行する。             |
+| 「Issue の着手から実装・レビュー・マージまで自走させて」   | `mise run mdw:auto:run --issue <n> --verify "<cmd>" [--method squash] [--no-ship] [--dry-run]` を実行する（検証失敗や判断不能時は `mdw:wait` を付与して安全停止）。         |
 
 利用できるタスクは `mise tasks ls --json` で確認できます。引数が不明な場合は、対象タスクの `--help` を読んでください。タスクはコピー元の絶対パスではなく、対象プロジェクトの mise から実行してください。
 

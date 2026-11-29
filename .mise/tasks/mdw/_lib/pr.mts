@@ -55,7 +55,10 @@ async function runGit(
 	return result;
 }
 
-async function readOriginGithubRepo(root: string, env: NodeJS.ProcessEnv) {
+export async function readOriginGithubRepo(
+	root: string,
+	env: NodeJS.ProcessEnv,
+) {
 	const remoteUrl = (
 		await runGit(["config", "--get", "remote.origin.url"], {
 			cwd: root,
