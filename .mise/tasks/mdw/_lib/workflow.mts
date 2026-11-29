@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runCommand } from "./command.mts";
 import { judgeFindings, loadReviewInput, saveJudgment } from "./judge.mts";
+import { verificationEnvironment } from "./review-fix.mts";
 import { ReviewWorkspace } from "./review-workspace.mts";
 
 const submitValueFlags = new Set([
@@ -76,7 +77,7 @@ export async function runDocsValidationIfPresent(
 	}
 	const result = await runCommand([process.execPath, validateScript], {
 		cwd: root,
-		env,
+		env: verificationEnvironment(env),
 		timeout: 30,
 		allowNonZero: true,
 	});

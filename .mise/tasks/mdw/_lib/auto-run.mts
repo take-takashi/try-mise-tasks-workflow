@@ -16,6 +16,7 @@ import { readOriginGithubRepo } from "./pr.mts";
 import {
 	assertNoIgnoredFileChanges,
 	isProtectedPath,
+	isVerificationExecutablePath,
 	listWorkingTreeChanges,
 	runVerificationCommand,
 	snapshotIgnoredFiles,
@@ -253,6 +254,50 @@ export function validateImplementResult(data: unknown) {
 	};
 }
 
+function assertPathWithinWorkspace(realRoot: string, filePath: string) {
+	const resolved = path.resolve(realRoot, filePath);
+	const rel = path.relative(realRoot, resolved);
+	if (
+		!rel ||
+		rel === ".." ||
+		rel.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(rel)
+	) {
+		throw new Error(
+			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
+		);
+	}
+	const segments = filePath.split("/");
+	let current = realRoot;
+	let nearestExisting = realRoot;
+	for (const segment of segments) {
+		current = path.join(current, segment);
+		try {
+			const stats = fs.lstatSync(current);
+			if (stats.isSymbolicLink()) {
+				throw new Error(
+					`シンボリックリンク（${filePath}）の変更・作成は許可されていません。`,
+				);
+			}
+			nearestExisting = current;
+		} catch (error) {
+			if (error?.code === "ENOENT") break;
+			throw error;
+		}
+	}
+	const realExisting = fs.realpathSync(nearestExisting);
+	const realRel = path.relative(realRoot, realExisting);
+	if (
+		realRel === ".." ||
+		realRel.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(realRel)
+	) {
+		throw new Error(
+			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
+		);
+	}
+}
+
 export function validateImplementedPaths(
 	changes: {
 		entries: Array<{
@@ -282,27 +327,7 @@ export function validateImplementedPaths(
 					`保護対象ファイル（${filePath}）の変更は許可されていません。`,
 				);
 			}
-			const resolved = path.resolve(realRoot, filePath);
-			const rel = path.relative(realRoot, resolved);
-			if (
-				!rel ||
-				rel === ".." ||
-				rel.startsWith(`..${path.sep}`) ||
-				path.isAbsolute(rel)
-			) {
-				throw new Error(
-					`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
-				);
-			}
-			try {
-				if (fs.lstatSync(resolved).isSymbolicLink()) {
-					throw new Error(
-						`シンボリックリンク（${filePath}）の変更・作成は許可されていません。`,
-					);
-				}
-			} catch (error) {
-				if (error?.code !== "ENOENT") throw error;
-			}
+			assertPathWithinWorkspace(realRoot, filePath);
 			if (!seen.has(filePath)) {
 				seen.add(filePath);
 				paths.push(filePath);
@@ -361,11 +386,9 @@ export async function escalateAutoRunToWait({
 		`- 停止工程: \`${stage}\``,
 		`- 停止理由: \`${reason}\``,
 		...(worktree?.branch ? [`- ブランチ: \`${worktree.branch}\``] : []),
-		...(worktree?.path ? [`- worktree: \`${worktree.path}\``] : []),
 		...(pr?.url ? [`- Draft PR: ${pr.url}`] : []),
 		"",
-		"### 詳細",
-		asPlainText(String(error || reason).slice(0, 2000)),
+		"ローカル環境で作業ツリーの差分・検証ログを確認したうえで対応してください。",
 	];
 
 	let waitComment: {
@@ -468,6 +491,16 @@ export async function runImplementStage({
 
 	const changes = await listWorkingTreeChanges(worktreePath, { env });
 	const { paths } = validateImplementedPaths(changes, worktreePath);
+	if (paths.some(isVerificationExecutablePath)) {
+		return {
+			ok: false,
+			reason: "touches_verification_code",
+			error:
+				"テスト・タスク・設定ファイルが変更されたため、自動検証を実行せず中断しました。人間が確認して検証してください。",
+			summary: parsed.summary,
+			paths,
+		};
+	}
 
 	const verification = await runVerificationCommand(verifyCommand, {
 		cwd: worktreePath,
@@ -548,10 +581,14 @@ export async function runFixLoopStage({
 			cwd: worktreePath,
 			env,
 		});
-		if (
-			fixResult.status !== "completed" &&
-			fixResult.status !== "no_unresolved_threads"
-		) {
+		if (fixResult.status === "no_unresolved_threads") {
+			return {
+				ok: true,
+				iterations: [...iterations, { step, fix: fixResult, review: null }],
+				remaining_threads: 0,
+			};
+		}
+		if (fixResult.status !== "completed") {
 			return {
 				ok: false,
 				reason: fixResult.status,
@@ -564,8 +601,8 @@ export async function runFixLoopStage({
 		}
 
 		const incrementalReview = await runReview({
-			base: `origin/${base}`,
-			head: "HEAD",
+			baseRef: `origin/${base}`,
+			headRef: "HEAD",
 			incremental: true,
 			tier,
 			cwd: worktreePath,

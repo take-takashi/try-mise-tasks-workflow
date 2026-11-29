@@ -7,6 +7,7 @@
 //USAGE flag "--base <branch>" help="PR のマージ先ベースブランチ" default="main"
 //USAGE flag "--no-ship" help="レビュー修正まで完了したあとマージ・cleanup を行わず Draft PR のまま停止する"
 //USAGE flag "--no-docs-validate" help="実装後および提出前の docs:validate をスキップする"
+//USAGE flag "--allow-untrusted-issue" help="OWNER / MEMBER / COLLABORATOR 以外の投稿者による Issue でも実行を許可する"
 //USAGE flag "--dry-run" help="外部書き込みや実装を行わず実行計画だけを表示する"
 
 import { AgentClient } from "../_lib/agent-client.mts";
@@ -24,6 +25,12 @@ import { fetchGithubIssue } from "../_lib/triage.mts";
 import { run as runShip } from "../ship.mts";
 import { run as runStart } from "../start.mts";
 import { run as runSubmit } from "../submit.mts";
+
+const trustedIssueAuthorAssociations = new Set([
+	"OWNER",
+	"MEMBER",
+	"COLLABORATOR",
+]);
 
 function parseIssueNumber(raw?: string | number | null) {
 	if (raw === undefined || raw === null || raw === "") {
@@ -44,6 +51,7 @@ export async function run({
 	base = "main",
 	noShip = false,
 	noDocsValidate = false,
+	allowUntrustedIssue = false,
 	dryRun = false,
 	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
 	env = process.env,
@@ -55,6 +63,7 @@ export async function run({
 	base?: string;
 	noShip?: boolean;
 	noDocsValidate?: boolean;
+	allowUntrustedIssue?: boolean;
 	dryRun?: boolean;
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
@@ -76,6 +85,17 @@ export async function run({
 		"implement",
 	);
 
+	// 対象 Issue の投稿者権限（OWNER / MEMBER / COLLABORATOR）を起動前に検証する。
+	const fetchedIssue = await fetchGithubIssue(issueNumber, { cwd, env });
+	if (
+		!allowUntrustedIssue &&
+		!trustedIssueAuthorAssociations.has(fetchedIssue.author_association)
+	) {
+		throw new Error(
+			`Issue #${issueNumber} の投稿者権限（${fetchedIssue.author_association}）は信頼済みではないため自走を拒否しました。信頼できる Issue の場合は --allow-untrusted-issue を指定してください。`,
+		);
+	}
+
 	// 1. 着手工程: Issue の難易度トリアージと作業用 worktree の作成を行う（--dry-run 時は計画のみ取得）。
 	const start = await runStart({
 		issue: issueNumber,
@@ -83,7 +103,6 @@ export async function run({
 		cwd,
 		env,
 	});
-	const fetchedIssue = await fetchGithubIssue(issueNumber, { cwd, env });
 	const tier = start.triage?.tier ?? null;
 
 	// --dry-run の場合は、実装・外部書き込みを行わずに実行計画を返す。
@@ -243,6 +262,7 @@ if (isMainModule(import.meta)) {
 				base: process.env.usage_base,
 				noShip: process.env.usage_no_ship === "true",
 				noDocsValidate: process.env.usage_no_docs_validate === "true",
+				allowUntrustedIssue: process.env.usage_allow_untrusted_issue === "true",
 				dryRun: process.env.usage_dry_run === "true",
 			});
 			console.log(JSON.stringify(result, null, 2));
@@ -260,6 +280,7 @@ if (isMainModule(import.meta)) {
 				"usage_base",
 				"usage_no_ship",
 				"usage_no_docs_validate",
+				"usage_allow_untrusted_issue",
 				"usage_dry_run",
 			],
 		},

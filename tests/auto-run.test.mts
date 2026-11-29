@@ -87,6 +87,7 @@ function setupFixture(t: test.TestContext) {
 				title: "feat(mdw): auto run",
 				body: "自走タスクを追加する。",
 				html_url: "https://github.com/example/demo/issues/53",
+				author_association: "OWNER",
 			},
 			prs: [],
 			threads: [],
@@ -331,6 +332,16 @@ if (prompt.includes("トリアージ担当")) {
       commit_message: "feat: bad",
       pr_title: "feat: bad",
       pr_body: "bad",
+    };
+  } else if (state.implementMode === "touches_verification") {
+    fs.mkdirSync(path.join(process.cwd(), "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(process.cwd(), "scripts/check.sh"), "echo bad\\n");
+    output = {
+      status: "implemented",
+      summary: "検証スクリプト変更",
+      commit_message: "feat: script",
+      pr_title: "feat: script",
+      pr_body: "script",
     };
   } else {
     fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "line1\\nline2\\n");
@@ -593,6 +604,47 @@ test("異常系・権限・安全性: 不正引数・codex・保護パス・シ�
 			),
 		/シンボリックリンク/,
 	);
+	const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdw-outside-"));
+	t.after(() => fs.rmSync(outsideDir, { recursive: true, force: true }));
+	fs.symlinkSync(outsideDir, path.join(root, "dirlink"));
+	assert.throws(
+		() =>
+			validateImplementedPaths(
+				{ entries: [{ status: "??", path: "dirlink/nested.txt" }] },
+				root,
+			),
+		/シンボリックリンク|ワークスペース外/,
+	);
+
+	// 権限・安全性: 信頼されない Issue 投稿者（author_association: NONE）を起動前に拒否する。
+	{
+		const {
+			root: untrustedRoot,
+			stateFile: untrustedStateFile,
+			env: untrustedEnv,
+		} = setupFixture(t);
+		const st = JSON.parse(fs.readFileSync(untrustedStateFile, "utf8"));
+		st.issue.author_association = "NONE";
+		fs.writeFileSync(untrustedStateFile, JSON.stringify(st));
+		const untrusted = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:auto:run",
+				"--issue",
+				"53",
+				"--verify",
+				"true",
+				"--method",
+				"squash",
+			],
+			untrustedRoot,
+			untrustedEnv,
+		);
+		assert.equal(untrusted.status, 1);
+		assert.match(untrusted.stderr, /信頼済みではない/);
+		assert.equal(fs.existsSync(path.join(untrustedRoot, ".worktree")), false);
+	}
 
 	// プロンプトインジェクション耐性: Issue 本文がフェンス内に隔離され、安全ルールが先頭に配置されること。
 	const prompt = buildImplementPrompt({
@@ -637,7 +689,37 @@ test("障害・境界値: 検証失敗・needs_human・反復上限超過で mdw
 		const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 		assert.deepEqual(state.issueLabels, ["mdw:wait"]);
 		assert.equal(state.issueComments.length, 1);
+		assert.equal(state.issueComments[0].includes(parsed.worktree.path), false);
 		assert.equal(state.prs.length, 0);
+	}
+
+	// 1b. 検証対象ファイル（scripts/）変更時は検証コマンドを実行せず touches_verification_code で停止する。
+	{
+		const { root, stateFile, env } = setupFixture(t);
+		const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		st.implementMode = "touches_verification";
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+		const marker = path.join(root, "verify-ran.txt");
+		const touched = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:auto:run",
+				"--issue",
+				"53",
+				"--verify",
+				`touch ${JSON.stringify(marker)}`,
+				"--method",
+				"squash",
+			],
+			root,
+			env,
+		);
+		assert.equal(touched.status, 1);
+		const parsed = parseTrailingJson(touched.stdout);
+		assert.equal(parsed.status, "waiting_human");
+		assert.equal(parsed.reason, "touches_verification_code");
+		assert.equal(fs.existsSync(marker), false);
 	}
 
 	// 2. 実装エージェントの needs_human 判定。
