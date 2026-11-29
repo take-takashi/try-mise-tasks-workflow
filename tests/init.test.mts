@@ -264,7 +264,9 @@ test("実行権限不足のクォート・シンボリックリンク除外・mi
 	fs.mkdirSync(gitOnlyBin);
 	const realGit = findExecutableOnPath("git", process.env, root);
 	assert.ok(realGit);
-	fs.symlinkSync(realGit, path.join(gitOnlyBin, "git"));
+	const gitLinkPath = path.join(gitOnlyBin, path.basename(realGit));
+	if (process.platform === "win32") fs.copyFileSync(realGit, gitLinkPath);
+	else fs.symlinkSync(realGit, gitLinkPath);
 
 	const targetTask = path.join(root, ".mise/tasks/mdw/check.mts");
 	const trickyTask = path.join(root, ".mise/tasks/mdw/odd'name task.mts");

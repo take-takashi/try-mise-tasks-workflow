@@ -191,17 +191,22 @@ export function isProtectedPath(filePath) {
 	if (segments.some((part) => !part || part === "." || part === "..")) {
 		return true;
 	}
-	const top = segments[0].toLowerCase();
-	const second = segments[1]?.toLowerCase() ?? "";
-	if (protectedTopLevelDirs.has(top)) return true;
-	if (
-		(top === ".mise" || top === "mise") &&
-		(second === "conf.d" ||
-			(segments.length === 2 && /^config(?:\..+)?\.toml$/.test(second)))
-	) {
-		return true;
+	const lowerSegments = segments.map((part) => part.toLowerCase());
+	if (protectedTopLevelDirs.has(lowerSegments[0])) return true;
+	for (let index = 0; index < lowerSegments.length - 1; index++) {
+		if (lowerSegments[index] !== ".mise" && lowerSegments[index] !== "mise") {
+			continue;
+		}
+		const next = lowerSegments[index + 1];
+		if (
+			next === "conf.d" ||
+			(index + 1 === lowerSegments.length - 1 &&
+				/^config(?:\..+)?\.toml$/.test(next))
+		) {
+			return true;
+		}
 	}
-	if (segments.some((part) => part.toLowerCase() === ".git")) return true;
+	if (lowerSegments.includes(".git")) return true;
 	const base = segments[segments.length - 1].toLowerCase();
 	if (
 		base === "mise.toml" ||
