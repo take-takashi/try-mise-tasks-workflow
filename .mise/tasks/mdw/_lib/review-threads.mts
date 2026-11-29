@@ -1,6 +1,5 @@
-import fs from "node:fs";
-import path from "node:path";
 import { githubGraphql } from "./github-pr.mts";
+import { readSafeWorktreeTextFile } from "./safe-file.mts";
 
 const reviewThreadsQuery = `
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
@@ -147,36 +146,11 @@ export async function fetchReviewThreads(
 }
 
 function readSafeReplyBodyFile(bodyFile, cwd) {
-	if (typeof bodyFile !== "string" || !bodyFile.trim())
-		throw new Error("--body-file には空でないファイルパスを指定してください。");
-	const base = fs.realpathSync(cwd);
-	const resolved = path.resolve(base, bodyFile);
-	let lstat: fs.Stats;
-	try {
-		lstat = fs.lstatSync(resolved);
-	} catch {
-		throw new Error(`返信本文ファイルを読み取れません: ${bodyFile}`);
-	}
-	if (lstat.isSymbolicLink() || !lstat.isFile())
-		throw new Error(
-			"--body-file には作業ディレクトリ配下の通常ファイルを指定してください。",
-		);
-	const realFile = fs.realpathSync(resolved);
-	const relative = path.relative(base, realFile);
-	if (
-		!relative ||
-		relative === ".." ||
-		relative.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(relative)
-	)
-		throw new Error(
-			"--body-file に作業ディレクトリ外のファイルは指定できません。",
-		);
-	if (lstat.size > maxReplyBodyFileBytes)
-		throw new Error(
-			`--body-file のサイズが上限（${maxReplyBodyFileBytes} バイト）を超えています。`,
-		);
-	return fs.readFileSync(realFile, "utf8");
+	return readSafeWorktreeTextFile(bodyFile, cwd, {
+		flagName: "--body-file",
+		label: "返信本文ファイル",
+		maxBytes: maxReplyBodyFileBytes,
+	});
 }
 
 export function resolveReplyBody({

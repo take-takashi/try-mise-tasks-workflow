@@ -170,7 +170,7 @@ Claude APIを使う場合は`MDW_REVIEW_SECURITY_BILLING=api`を指定し、秘�
 
 各`target`には、実際には上位の`target`と同じ値が入ります。共通スキーマは`mdw/_lib/review-data.mts`に含まれます。プログラム側では、このスキーマで使用する必須フィールド、型、列挙値、最小値と余分なフィールドを個別に検証します。汎用のJSON Schema検証器ではないため、スキーマを変更するときは検証も更新してください。
 
-ライブラリでは、`ReviewWorkspace`（`review-workspace.mts`）が worktree のルートと出力ファイルを扱い、`AgentClient`（`agent-client.mts`）が環境変数のスナップショット、ワークフローごとの設定の解決と検証、認証確認、AI CLI の構造化出力と対話の呼び出しを扱います。レビュー、Judge、interview、issue、worktree のブランチ名生成は同じクラスを使います。`workflow` には既定の `review`、`interview`、`issue`、`worktree` を指定でき、設定は各ワークフローの `MDW_*` から `MDW_DEFAULT_*` の順に解決します。レビューの役割ごとの設定と旧 `AWF_REVIEW_*` の互換性も保持します。各処理は実行ごとのインスタンスを使い、変更可能な共有のルートや出力先を持ちません。コマンド実行、JSON の読み書き、レビュー結果の検証は、それぞれのモジュールの関数として利用します。工程の順序と並列実行は、mise が実行するタスクファイルに記述します。
+ライブラリでは、`ReviewWorkspace`（`review-workspace.mts`）が worktree のルートと出力ファイルを扱い、`AgentClient`（`agent-client.mts`）が環境変数のスナップショット、ワークフローごとの設定の解決と検証、認証確認、AI CLI の構造化出力と対話の呼び出しを扱います。レビュー、Judge、interview、issue、commit、worktree のブランチ名生成は同じクラスを使います。`workflow` には既定の `review`、`interview`、`issue`、`commit`、`worktree` を指定でき、設定は各ワークフローの `MDW_*` から `MDW_DEFAULT_*` の順に解決します。レビューの役割ごとの設定と旧 `AWF_REVIEW_*` の互換性も保持します。各処理は実行ごとのインスタンスを使い、変更可能な共有のルートや出力先を持ちません。コマンド実行、JSON の読み書き、レビュー結果の検証は、それぞれのモジュールの関数として利用します。工程の順序と並列実行は、mise が実行するタスクファイルに記述します。
 
 Codexには読み取り専用のサンドボックスを指定し、Claudeにはファイル検索・読み取りとBashのツールを許可してplanモードで起動します。`agy`には `--input-format text` で標準入力からプロンプトを渡し、`--sandbox`、`--disable-slash-commands`、およびセッション限定の `--settings`（`agentMode: ""`、`toolPermission: "request-review"`、`write_file(*)`・外部アクセス・MCP の拒否、`Bash` 許可時は `git diff` / `git show` / `git log` / `git rev-parse` の許可と `--output` 等やシェル演算子の `deny`、読み取りツール未指定時は `read_file(*)` の `deny`）を指定したうえで、`--output-format json` と `--json-schema` で構造化出力を取得します（拒否されたツール呼び出し `denied_actions` は `limitations` に記録します。ただし `agy` のターミナルサンドボックスやコマンド権限ルールはワークスペース書き込みや Git の外部差分・テキスト変換ドライバーを OS レベルで完全隔離するものではありません）。コミットIDを使って差分とファイルを調べるよう依頼しますが、作業ツリーのファイルを読めないように隔離するものではありません。CLI自身の設定、フック、プラグイン、管理者設定なども完全には隔離しません。CLIのツールが読めない文字コードや、Gitがバイナリーと扱うファイルがある場合、モデルによって確認の可否が異なります。`limitations`はモデルの申告であり、すべての確認漏れを自動検知するものではありません。Judgeによる判定の精度と効果は今後の検証項目です。
 
@@ -209,6 +209,18 @@ mise exec -- node --test tests/*.test.mts
 mise run lint
 mise run format
 ```
+
+## コミット
+
+`mdw:commit` は、明示的に指定したファイルパス（省略時は既にステージ済みの変更のみ）を対象に、日本語の Conventional Commits 形式を検証してコミットするタスクです。既定で `--all` を行わないため、ローカルの一時ファイルを誤って巻き込む事故を防ぎます。`main` ブランチ上や detached HEAD、`.env*`・`.mdw/models.local.env`・`.reviews/`・`.worktree/` へのコミットは拒否します。
+
+```sh
+mise run mdw:commit --message "feat(mdw): 新機能を追加する" path/to/file1 path/to/file2
+mise run mdw:commit --dry-run --message "fix(mdw): 不具合を修正する" path/to/file1
+mise run mdw:commit path/to/file1
+```
+
+`--message` と `--message-file` を両方省略すると、共通の `AgentClient`（設定は `MDW_COMMIT_*` → `MDW_DEFAULT_*`）が差分から Conventional Commits 形式の日本語メッセージを生成します。結果は `commit_sha`・`branch`・`message`・`paths` を含む JSON で出力します。
 
 ## 作業用 worktree
 
