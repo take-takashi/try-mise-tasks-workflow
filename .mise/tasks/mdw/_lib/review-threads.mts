@@ -85,17 +85,29 @@ mutation($threadId: ID!) {
 
 export async function fetchReviewThreads(
 	target,
-	{ includeResolved = false, maxPages = 50 } = {},
+	{
+		includeResolved = false,
+		maxPages = 50,
+		env = process.env,
+	}: {
+		includeResolved?: boolean;
+		maxPages?: number;
+		env?: NodeJS.ProcessEnv;
+	} = {},
 ) {
 	const threads = [];
 	let cursor = null;
 	for (let page = 0; page < maxPages; page++) {
-		const data = await githubGraphql(reviewThreadsQuery, {
-			owner: target.owner,
-			repo: target.repo,
-			number: target.number,
-			cursor,
-		});
+		const data = await githubGraphql(
+			reviewThreadsQuery,
+			{
+				owner: target.owner,
+				repo: target.repo,
+				number: target.number,
+				cursor,
+			},
+			{ env },
+		);
 		const connection = data?.repository?.pullRequest?.reviewThreads;
 		if (!connection || !Array.isArray(connection.nodes)) {
 			throw new Error("Pull Request のレビュースレッド一覧を取得できません。");
@@ -173,11 +185,18 @@ export function resolveReplyBody({
 	return content;
 }
 
-async function resolveLatestComment(thread) {
+async function resolveLatestComment(
+	thread,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	if (!thread.comments_truncated) return thread.comments.at(-1) ?? null;
-	const data = await githubGraphql(latestThreadCommentQuery, {
-		threadId: thread.id,
-	});
+	const data = await githubGraphql(
+		latestThreadCommentQuery,
+		{
+			threadId: thread.id,
+		},
+		{ env },
+	);
 	const latest = data?.node?.comments?.nodes?.[0];
 	if (!latest || typeof latest.id !== "string")
 		throw new Error("対象スレッドの最新コメントを取得できませんでした。");
@@ -190,7 +209,19 @@ async function resolveLatestComment(thread) {
 
 export async function replyToReviewThread(
 	target,
-	{ threadId, body = null, resolve = false, dryRun = false },
+	{
+		threadId,
+		body = null,
+		resolve = false,
+		dryRun = false,
+		env = process.env,
+	}: {
+		threadId?: string;
+		body?: string | null;
+		resolve?: boolean;
+		dryRun?: boolean;
+		env?: NodeJS.ProcessEnv;
+	},
 ) {
 	if (typeof threadId !== "string" || !threadId.trim())
 		throw new Error("--thread にレビュースレッド ID を指定してください。");
@@ -203,6 +234,7 @@ export async function replyToReviewThread(
 
 	const { threads } = await fetchReviewThreads(target, {
 		includeResolved: true,
+		env,
 	});
 	const thread = threads.find((item) => item.id === threadId);
 	if (!thread)
@@ -211,7 +243,9 @@ export async function replyToReviewThread(
 		);
 
 	const lastComment =
-		typeof body === "string" ? await resolveLatestComment(thread) : null;
+		typeof body === "string"
+			? await resolveLatestComment(thread, { env })
+			: null;
 	const duplicateReply = typeof body === "string" && lastComment?.body === body;
 
 	if (dryRun) {
@@ -235,10 +269,14 @@ export async function replyToReviewThread(
 			commentUrl = lastComment.url;
 			alreadyReplied = true;
 		} else {
-			const replyData = await githubGraphql(replyThreadMutation, {
-				threadId,
-				body,
-			});
+			const replyData = await githubGraphql(
+				replyThreadMutation,
+				{
+					threadId,
+					body,
+				},
+				{ env },
+			);
 			const comment = replyData?.addPullRequestReviewThreadReply?.comment;
 			if (typeof comment?.id !== "string" || typeof comment?.url !== "string") {
 				throw new Error("スレッドへの返信結果を取得できませんでした。");
@@ -276,7 +314,11 @@ export async function replyToReviewThread(
 		resolveReviewThread?: { thread?: { isResolved?: boolean } };
 	};
 	try {
-		resolveData = await githubGraphql(resolveThreadMutation, { threadId });
+		resolveData = await githubGraphql(
+			resolveThreadMutation,
+			{ threadId },
+			{ env },
+		);
 	} catch (error) {
 		const suffix = commentUrl
 			? `スレッドへの返信（${commentUrl}）は完了しましたが、`

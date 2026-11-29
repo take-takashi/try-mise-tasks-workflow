@@ -210,7 +210,12 @@ export async function verifyOpenPullRequest(
 	};
 }
 
-export async function addIssueLabels(target, issueNumber, labels) {
+export async function addIssueLabels(
+	target,
+	issueNumber,
+	labels,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) {
 		throw new Error("ラベル付与先の Issue 番号が不正です。");
 	}
@@ -227,6 +232,27 @@ export async function addIssueLabels(target, issueNumber, labels) {
 		`repos/${target.owner}/${target.repo}/issues/${issueNumber}/labels`,
 		["--method", "POST", "--input", "-"],
 		JSON.stringify({ labels: normalized }),
+		{ env },
+	);
+}
+
+export async function addIssueComment(
+	target,
+	issueNumber,
+	body,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) {
+		throw new Error("コメント投稿先の Issue 番号が不正です。");
+	}
+	if (typeof body !== "string" || !body.trim()) {
+		throw new Error("Issue コメント本文は空にできません。");
+	}
+	return await githubApi(
+		`repos/${target.owner}/${target.repo}/issues/${issueNumber}/comments`,
+		["--method", "POST", "--input", "-"],
+		JSON.stringify({ body: body.trim() }),
+		{ env },
 	);
 }
 

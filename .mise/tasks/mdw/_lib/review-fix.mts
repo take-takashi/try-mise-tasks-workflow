@@ -284,10 +284,23 @@ export function buildFixPrompt(
 	return `${staticGuide}\n\n${dynamicContext}`;
 }
 
-async function runGit(args, { cwd, input = "", timeout = 30 }) {
+async function runGit(
+	args,
+	{
+		cwd,
+		input = "",
+		timeout = 30,
+		env = process.env,
+	}: {
+		cwd?: string;
+		input?: string;
+		timeout?: number;
+		env?: NodeJS.ProcessEnv;
+	},
+) {
 	const { stdout, stderr, code, signal } = await runCommand(["git", ...args], {
 		cwd,
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
 		input,
 		timeout,
 		allowNonZero: true,
@@ -303,13 +316,16 @@ async function runGit(args, { cwd, input = "", timeout = 30 }) {
 
 export async function verifyLocalWorktreeMatchesPr(
 	target,
-	{ cwd = process.env.MISE_ORIGINAL_CWD || process.cwd() } = {},
+	{
+		cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
+		env = process.env,
+	}: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ) {
-	const root = (await runGit(["rev-parse", "--show-toplevel"], { cwd }))
+	const root = (await runGit(["rev-parse", "--show-toplevel"], { cwd, env }))
 		.toString("utf8")
 		.trim();
 	const remoteUrl = (
-		await runGit(["remote", "get-url", "origin"], { cwd: root })
+		await runGit(["config", "--get", "remote.origin.url"], { cwd: root, env })
 	)
 		.toString("utf8")
 		.trim();
@@ -323,7 +339,7 @@ export async function verifyLocalWorktreeMatchesPr(
 			"現在のリポジトリの origin が指定された Pull Request のリポジトリと一致しません。",
 		);
 	}
-	const status = (await runGit(["status", "--porcelain"], { cwd: root }))
+	const status = (await runGit(["status", "--porcelain"], { cwd: root, env }))
 		.toString("utf8")
 		.trim();
 	if (status) {
@@ -332,7 +348,7 @@ export async function verifyLocalWorktreeMatchesPr(
 		);
 	}
 	const branch = (
-		await runGit(["symbolic-ref", "--short", "HEAD"], { cwd: root })
+		await runGit(["symbolic-ref", "--short", "HEAD"], { cwd: root, env })
 	)
 		.toString("utf8")
 		.trim();
@@ -341,7 +357,7 @@ export async function verifyLocalWorktreeMatchesPr(
 			`現在のブランチ（${branch}）が Pull Request のヘッドブランチ（${target.headRef}）と一致しません。`,
 		);
 	}
-	const headCommit = (await runGit(["rev-parse", "HEAD"], { cwd: root }))
+	const headCommit = (await runGit(["rev-parse", "HEAD"], { cwd: root, env }))
 		.toString("utf8")
 		.trim();
 	if (headCommit !== target.headSha) {
@@ -414,9 +430,12 @@ export function validateFixPlan(data, threads) {
 	return { commitMessage, results: ordered };
 }
 
-export async function listWorkingTreeChanges(cwd) {
+export async function listWorkingTreeChanges(
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const raw = (
-		await runGit(["status", "--porcelain", "-z", "-uall"], { cwd })
+		await runGit(["status", "--porcelain", "-z", "-uall"], { cwd, env })
 	).toString("utf8");
 	if (!raw) return { entries: [], paths: [] };
 	const tokens = raw.split("\0");
@@ -446,9 +465,15 @@ export async function listWorkingTreeChanges(cwd) {
 	return { entries, paths: [...seen] };
 }
 
-export async function snapshotIgnoredFiles(cwd) {
+export async function snapshotIgnoredFiles(
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const raw = (
-		await runGit(["status", "--porcelain", "-z", "-uall", "--ignored"], { cwd })
+		await runGit(["status", "--porcelain", "-z", "-uall", "--ignored"], {
+			cwd,
+			env,
+		})
 	).toString("utf8");
 	const snapshot = new Map<string, string>();
 	if (!raw) return snapshot;
@@ -483,8 +508,12 @@ export async function snapshotIgnoredFiles(cwd) {
 	return snapshot;
 }
 
-export async function assertNoIgnoredFileChanges(beforeSnapshot, cwd) {
-	const afterSnapshot = await snapshotIgnoredFiles(cwd);
+export async function assertNoIgnoredFileChanges(
+	beforeSnapshot,
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const afterSnapshot = await snapshotIgnoredFiles(cwd, { env });
 	const changed = [];
 	for (const [filePath, sig] of afterSnapshot.entries()) {
 		if (beforeSnapshot.get(filePath) !== sig) changed.push(filePath);
@@ -599,14 +628,21 @@ export async function commitAndPushFixes({
 	headRef,
 	commitMessage,
 	paths,
+	env = process.env,
+}: {
+	cwd: string;
+	headRef: string;
+	commitMessage: string;
+	paths: string[];
+	env?: NodeJS.ProcessEnv;
 }) {
 	if (!Array.isArray(paths) || paths.length === 0) {
 		throw new Error("ステージ対象のファイルパスがありません。");
 	}
 	const allowed = new Set(paths);
-	await runGit(["add", "--", ...paths], { cwd });
+	await runGit(["add", "--", ...paths], { cwd, env });
 	const stagedRaw = (
-		await runGit(["diff", "--cached", "--name-only", "-z"], { cwd })
+		await runGit(["diff", "--cached", "--name-only", "-z"], { cwd, env })
 	).toString("utf8");
 	const staged = stagedRaw.split("\0").filter(Boolean);
 	if (!staged.length) {
@@ -621,14 +657,16 @@ export async function commitAndPushFixes({
 	await runGit(["commit", "--file=-"], {
 		cwd,
 		input: `${commitMessage}\n`,
+		env,
 	});
-	const commitSha = (await runGit(["rev-parse", "HEAD"], { cwd }))
+	const commitSha = (await runGit(["rev-parse", "HEAD"], { cwd, env }))
 		.toString("utf8")
 		.trim();
 	try {
 		await runGit(["push", "origin", `HEAD:refs/heads/${headRef}`], {
 			cwd,
 			timeout: 60,
+			env,
 		});
 	} catch (error) {
 		const wrapped = new Error(
@@ -640,7 +678,11 @@ export async function commitAndPushFixes({
 	return commitSha;
 }
 
-export async function reportThreadResults(target, plan, { commitSha }) {
+export async function reportThreadResults(
+	target,
+	plan,
+	{ commitSha, env = process.env },
+) {
 	const replies = [];
 	const failed = [];
 	const shortSha = commitSha ? commitSha.slice(0, 7) : null;
@@ -665,6 +707,7 @@ export async function reportThreadResults(target, plan, { commitSha }) {
 				threadId: item.thread_id,
 				body,
 				resolve: isFixed,
+				env,
 			});
 			replies.push({ ...result, status: item.status, ok: true });
 		} catch (error) {
@@ -686,20 +729,27 @@ export async function reportThreadResults(target, plan, { commitSha }) {
 	return { replies, failed };
 }
 
-export async function escalateToWait(target, issueNumber) {
+export async function escalateToWait(
+	target,
+	issueNumber,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	if (!issueNumber) return { labeled: false, issue_number: null };
-	await addIssueLabels(target, issueNumber, ["mdw:wait"]);
+	await addIssueLabels(target, issueNumber, ["mdw:wait"], { env });
 	return { labeled: true, issue_number: issueNumber };
 }
 
 export async function tryEscalateToWait(
 	target,
 	issueNumber,
-	{ warn = console.error } = {},
+	{
+		warn = console.error,
+		env = process.env,
+	}: { warn?: (message: string) => void; env?: NodeJS.ProcessEnv } = {},
 ) {
 	if (!issueNumber) return { labeled: false, issue_number: null };
 	try {
-		return await escalateToWait(target, issueNumber);
+		return await escalateToWait(target, issueNumber, { env });
 	} catch (error) {
 		warn(
 			`警告: Issue #${issueNumber} への mdw:wait ラベル付与に失敗しました: ${error.message}`,

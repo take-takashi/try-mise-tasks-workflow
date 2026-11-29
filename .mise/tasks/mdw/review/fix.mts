@@ -46,14 +46,23 @@ export async function run({
 	maxIterations: rawMaxIterations,
 	dryRun = false,
 	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
+	env = process.env,
+}: {
+	pr?: string;
+	issue?: string | number;
+	verify?: string;
+	maxIterations?: string | number;
+	dryRun?: boolean;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
 } = {}) {
 	// 反復上限・検証コマンド・修正用プロンプトの妥当性を先に検証する。
 	const maxIterations = resolveMaxIterations(rawMaxIterations);
-	const verifyCommand = resolveVerifyCommand(verify);
+	const verifyCommand = resolveVerifyCommand(verify, env);
 	validateFixPrompt();
 
 	// 対象のオープンな Pull Request を確認し、紐づく Issue 番号を特定する。
-	let target = await verifyOpenPullRequest(pr);
+	let target = await verifyOpenPullRequest(pr, { env });
 	const linkedIssue = resolveLinkedIssueNumber({
 		explicitIssue: issue,
 		prBody: target.body,
@@ -61,11 +70,12 @@ export async function run({
 	});
 
 	// 現在の worktree・origin リモート・ブランチ・HEAD が対象 PR と一致することを確認する。
-	const worktree = await verifyLocalWorktreeMatchesPr(target, { cwd });
+	const worktree = await verifyLocalWorktreeMatchesPr(target, { cwd, env });
 
 	// 現在の未解決レビュースレッドを取得し、0 件なら何もせず終了する。
 	let { threads } = await fetchReviewThreads(target, {
 		includeResolved: false,
+		env,
 	});
 	if (!threads.length) {
 		return {
@@ -105,7 +115,7 @@ export async function run({
 
 	// 自動修正対象が 0 件（信頼できない投稿者や保護対象パスのみ）の場合は AI を呼ばずに人間へ引き渡す。
 	if (!fixableThreads.length) {
-		const waitLabel = await tryEscalateToWait(target, linkedIssue);
+		const waitLabel = await tryEscalateToWait(target, linkedIssue, { env });
 		return {
 			pr: target.url,
 			status: "needs_human",
@@ -118,7 +128,11 @@ export async function run({
 	}
 
 	// 修正に使う AI CLI がシェル禁止の書き込み実行に対応していることと認証を事前に確認する。
-	const agent = new AgentClient({ cwd: worktree.root });
+	const agent = new AgentClient({
+		cwd: worktree.root,
+		environment: env,
+		workflow: "review_fix",
+	});
 	const settings = agent.config("fix");
 	agent.assertWritableProvider(settings, "fix");
 	await agent.check(["fix"], { log: console.error });
@@ -130,7 +144,7 @@ export async function run({
 	for (let step = 1; step <= maxIterations; step++) {
 		try {
 			// AI 実行前に .gitignore 対象ファイルの状態を記録し、対象スレッドのファイルだけに書き込みを許可して実行する。
-			const ignoredBefore = await snapshotIgnoredFiles(worktree.root);
+			const ignoredBefore = await snapshotIgnoredFiles(worktree.root, { env });
 			const targetWritePaths = [
 				...new Set(fixableThreads.map((thread) => thread.path).filter(Boolean)),
 			];
@@ -145,7 +159,7 @@ export async function run({
 					role: "fix",
 				},
 			);
-			await assertNoIgnoredFileChanges(ignoredBefore, worktree.root);
+			await assertNoIgnoredFileChanges(ignoredBefore, worktree.root, { env });
 			const plan = validateFixPlan(data, fixableThreads);
 
 			// AI の報告と作業ツリーの差分有無に矛盾がないか確認する。
@@ -153,7 +167,7 @@ export async function run({
 			const needsHumanItems = plan.results.filter(
 				(item) => item.status === "needs_human",
 			);
-			const changes = await listWorkingTreeChanges(worktree.root);
+			const changes = await listWorkingTreeChanges(worktree.root, { env });
 			const changed = changes.entries.length > 0;
 			if (fixedItems.length > 0 && !changed) {
 				throw new Error(
@@ -196,6 +210,7 @@ export async function run({
 				}
 				verification = await runVerificationCommand(verifyCommand, {
 					cwd: worktree.root,
+					env,
 				});
 				if (!verification.ok) {
 					const failure = new Error(
@@ -210,12 +225,14 @@ export async function run({
 					headRef: target.headRef,
 					commitMessage: plan.commitMessage,
 					paths: stagedPaths,
+					env,
 				});
 			}
 
 			// プッシュ完了後に、各スレッドへ個別に返信＆resolve を実行し、部分失敗時も状態を保持する。
 			const { replies, failed } = await reportThreadResults(target, plan, {
 				commitSha,
+				env,
 			});
 			iterations.push({
 				iteration: step,
@@ -241,19 +258,20 @@ export async function run({
 			}
 
 			// 次の反復に備えて PR の最新状態と残存する未解決スレッドを確認する。
-			target = await verifyOpenPullRequest(pr);
+			target = await verifyOpenPullRequest(pr, { env });
 			({ threads } = await fetchReviewThreads(target, {
 				includeResolved: false,
+				env,
 			}));
 			({ fixableThreads, skippedThreads } =
 				partitionThreadsForAutoFix(threads));
 			if (!fixableThreads.length) break;
 			if (step < maxIterations) {
-				await verifyLocalWorktreeMatchesPr(target, { cwd: worktree.root });
+				await verifyLocalWorktreeMatchesPr(target, { cwd: worktree.root, env });
 			}
 		} catch (error) {
 			// 反復途中の失敗は一律 mdw:wait を付与し、完了済み反復や未プッシュ SHA を保持した結果を返す。
-			const waitLabel = await tryEscalateToWait(target, linkedIssue);
+			const waitLabel = await tryEscalateToWait(target, linkedIssue, { env });
 			return {
 				pr: target.url,
 				status: "failed",
@@ -274,8 +292,9 @@ export async function run({
 	let remaining = threads.length;
 	if (partialFailure || needsHumanEscalation) {
 		try {
-			remaining = (await fetchReviewThreads(target, { includeResolved: false }))
-				.threads.length;
+			remaining = (
+				await fetchReviewThreads(target, { includeResolved: false, env })
+			).threads.length;
 		} catch {
 			remaining = fallbackRemainingCount(iterations, skippedThreads);
 		}
@@ -286,7 +305,7 @@ export async function run({
 		skippedThreads.length > 0 ||
 		remaining > 0;
 	const waitLabel = shouldWait
-		? await tryEscalateToWait(target, linkedIssue)
+		? await tryEscalateToWait(target, linkedIssue, { env })
 		: { labeled: false, issue_number: linkedIssue };
 
 	const status = partialFailure

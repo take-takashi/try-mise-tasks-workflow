@@ -173,13 +173,80 @@ Claude APIを使う場合は`MDW_REVIEW_SECURITY_BILLING=api`を指定し、秘�
 
 ```json
 {
-  "target": {"run_id": "...", "base_ref": "main", "head_ref": "HEAD", "base_commit": "...", "merge_base_commit": "...", "head_commit": "...", "changed_files": [{"path": "app.py", "binary": false, "path_encoding_error": false}]},
-  "duration_seconds": 32.1,
-  "reviews": [
-    {"reviewer_id": "security", "provider": "codex", "model": null, "effort": "medium", "billing": "subscription", "duration_seconds": 30.0, "target": {}, "review": {"findings": [], "limitations": [], "file_coverage": [{"file": "app.py", "status": "reviewed", "detail": "コミット間の差分を確認"}]}},
-    {"reviewer_id": "architecture", "provider": "codex", "model": null, "effort": "medium", "billing": "subscription", "duration_seconds": 31.0, "target": {}, "review": {"findings": [], "limitations": [], "file_coverage": [{"file": "app.py", "status": "reviewed", "detail": "コミット間の差分を確認"}]}},
-    {"reviewer_id": "quality", "provider": "codex", "model": null, "effort": "medium", "billing": "subscription", "duration_seconds": 32.0, "target": {}, "review": {"findings": [], "limitations": [], "file_coverage": [{"file": "app.py", "status": "reviewed", "detail": "コミット間の差分を確認"}]}}
-  ]
+	"target": {
+		"run_id": "...",
+		"base_ref": "main",
+		"head_ref": "HEAD",
+		"base_commit": "...",
+		"merge_base_commit": "...",
+		"head_commit": "...",
+		"changed_files": [
+			{ "path": "app.py", "binary": false, "path_encoding_error": false }
+		]
+	},
+	"duration_seconds": 32.1,
+	"reviews": [
+		{
+			"reviewer_id": "security",
+			"provider": "codex",
+			"model": null,
+			"effort": "medium",
+			"billing": "subscription",
+			"duration_seconds": 30.0,
+			"target": {},
+			"review": {
+				"findings": [],
+				"limitations": [],
+				"file_coverage": [
+					{
+						"file": "app.py",
+						"status": "reviewed",
+						"detail": "コミット間の差分を確認"
+					}
+				]
+			}
+		},
+		{
+			"reviewer_id": "architecture",
+			"provider": "codex",
+			"model": null,
+			"effort": "medium",
+			"billing": "subscription",
+			"duration_seconds": 31.0,
+			"target": {},
+			"review": {
+				"findings": [],
+				"limitations": [],
+				"file_coverage": [
+					{
+						"file": "app.py",
+						"status": "reviewed",
+						"detail": "コミット間の差分を確認"
+					}
+				]
+			}
+		},
+		{
+			"reviewer_id": "quality",
+			"provider": "codex",
+			"model": null,
+			"effort": "medium",
+			"billing": "subscription",
+			"duration_seconds": 32.0,
+			"target": {},
+			"review": {
+				"findings": [],
+				"limitations": [],
+				"file_coverage": [
+					{
+						"file": "app.py",
+						"status": "reviewed",
+						"detail": "コミット間の差分を確認"
+					}
+				]
+			}
+		}
+	]
 }
 ```
 
@@ -267,6 +334,20 @@ mise run mdw:ship --pr https://github.com/OWNER/REPO/pull/123 --method squash /�
 - `mdw:start` は `mdw:triage` による難易度判定と `mdw:worktree:new` による worktree 作成を連続実行します（`--skip-triage` でトリアージ省略、`--dry-run` 対応）。
 - `mdw:submit` は `.mise/tasks/docs/validate.mts` と `docs/` がある場合は先に `docs:validate` を実行し（`--no-docs-validate` でスキップ可）、`mdw:commit` → `mdw:pr:create --draft`（`--no-draft` で通常 PR）→ `mdw:review` →（指摘が 1 件以上あれば `mdw:review:judge` → 採用分を `mdw:review:post`）までを一括で進めます。
 - `mdw:ship` は親チェックアウトから `mdw:pr:ready` → `mdw:pr:merge` → 親 `main` の `git pull --ff-only` → `mdw:worktree:cleanup`（既定で `.reviews/` 掃除を有効、`--no-clean-reviews` で無効化）を一括実行します。途中のマージ等で失敗した場合は後続の `cleanup` を実行しません。
+
+### 自走オーケストレータ（`mdw:auto:run`）
+
+Issue 番号を渡すだけで、着手から実装・検証・Draft PR・レビュー・指摘修正・マージ・cleanup まで一気通貫で自走するタスクも備えています。
+
+```sh
+mise run mdw:auto:run --issue 53 --verify "mise run check && mise exec -- node --test tests/*.test.mts" --method squash
+mise run mdw:auto:run --issue 53 --verify "mise run check" --no-ship
+mise run mdw:auto:run --issue 53 --verify "mise run check" --method squash --dry-run
+```
+
+- 工程順: `mdw:start`（トリアージ＋worktree 作成）→ `implement`（`AgentClient` による実装・`docs/specs/` 更新・`--verify`・`docs:validate`）→ `mdw:submit`（コミット・Draft PR・レビュー・Judge・PR 投稿）→ `fix_loop`（未解決スレッドがあれば `mdw:review:fix` と `mdw:review --incremental` を最大 `--max-fix-iterations` 回、既定 2 回反復）→ `mdw:ship`（`--no-ship` 未指定かつ未解決スレッド 0 件の場合のみ実行）。
+- 安全前提: 実装工程では保護対象パス（`.git` / `.github` / `.mdw` / `.claude` / `.agents` / `mise*.toml` / `.env*`）やシンボリックリンク・ワークスペース外への変更を拒否し、`codex` などシェル実行を禁止できないプロバイダーは起動前に拒否します。
+- 引き渡し: 検証失敗、`needs_human` 判定、修正反復の上限到達、または途中エラー時はマージや cleanup に進まず、Issue への状況コメントと `mdw:wait` ラベルを付与し、worktree と Draft PR を保持したまま終了コード 1 で停止します。
 
 ## 作業用 worktree
 
