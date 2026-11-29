@@ -17,7 +17,7 @@ export async function run(options = {}) {
 	// レビューに使うプロンプトが揃っているか先に確認する。
 	validateReviewPrompts(["quality"]);
 	// レビューするコミットと変更ファイルを固定する。
-	const manifest = await prepare(options, workspace);
+	const manifest = await prepare({ ...options, roles: ["quality"] }, workspace);
 	// レビューに使う AI CLI の設定と認証を確認する。
 	await agent.check(["quality"]);
 	// 変更の正しさやテスト観点の妥当性を確認する。

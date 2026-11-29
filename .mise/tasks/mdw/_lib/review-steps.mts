@@ -151,7 +151,6 @@ export async function prepare(
 	const previousFromWorkspace = options.incremental
 		? readPreviousHeadCommit(workspace)
 		: null;
-	workspace.reset();
 	const rev = async (ref: string) =>
 		(
 			await runCommand(
@@ -236,6 +235,7 @@ export async function prepare(
 	}
 
 	let sharedDiffTruncated = false;
+	let sharedText = "";
 	if (diffMaxBytes > 0) {
 		const patchBuffer = (
 			await runCommand(
@@ -254,12 +254,15 @@ export async function prepare(
 		).stdout;
 		const { text, truncated } = truncateUtf8Bytes(patchBuffer, diffMaxBytes);
 		sharedDiffTruncated = truncated;
-		const sharedText = truncated
+		sharedText = truncated
 			? `${text}\n... (差分が上限 ${diffMaxBytes} バイトを超えたため省略しました。残りは git diff で確認してください) ...`
 			: text;
-		if (sharedText.trim()) {
-			workspace.writeText("diff.txt", sharedText);
-		}
+	}
+
+	// 前提条件（ref 解決・祖先確認・差分存在確認）がすべて通ってから既存の成果物を消去する。
+	workspace.reset();
+	if (sharedText.trim()) {
+		workspace.writeText("diff.txt", sharedText);
 	}
 
 	const manifest = {

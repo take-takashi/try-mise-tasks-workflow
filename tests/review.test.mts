@@ -730,6 +730,8 @@ console.log(JSON.stringify({
 		runReview({ cwd: root, since: "HEAD", env }),
 		/増分レビュー対象の差分がありません/,
 	);
+	// 前提条件エラー時に既存の .reviews/merged.json が破壊されず保持されていること。
+	assert.equal(fs.existsSync(path.join(root, ".reviews/merged.json")), true);
 
 	// 祖先でないコミット（別ブランチのコミット）を --since に渡した場合は拒否する。
 	command("git", ["switch", "-c", "other-branch", "main"], { cwd: root });
