@@ -34,9 +34,9 @@ export async function run({
 	const parsed = parsePullRequestUrl(pr);
 	await verifyPullRequestMatchesOrigin(parsed, { cwd, env });
 	// 対象のオープンな Pull Request とヘッドコミット SHA を確認する。
-	const target = await verifyOpenPullRequest(pr);
+	const target = await verifyOpenPullRequest(pr, { env });
 	// GitHub REST API でマージを実行する（ローカルブランチや worktree は変更しない）。
-	return mergePullRequest(target, resolvedMethod, { dryRun });
+	return mergePullRequest(target, resolvedMethod, { dryRun, env });
 }
 
 // タスクファイルを直接実行したときに、mise が渡した引数で run() を呼び出す。

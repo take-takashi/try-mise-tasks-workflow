@@ -3,6 +3,21 @@ import path from "node:path";
 
 const defaultMaxTextFileBytes = 65536;
 
+export function isSensitiveWorktreePath(relativePath: string) {
+	const normalized = relativePath.replace(/\\/g, "/").toLowerCase();
+	const segments = normalized.split("/").filter(Boolean);
+	if (segments.includes(".git")) return true;
+	const base = segments.at(-1) ?? "";
+	if (base === ".env" || base.startsWith(".env.")) return true;
+	if (
+		normalized === ".mdw/models.local.env" ||
+		normalized.endsWith("/.mdw/models.local.env")
+	) {
+		return true;
+	}
+	return false;
+}
+
 // 作業ディレクトリ（または指定したルート境界）配下の通常ファイルのみを安全に UTF-8 テキストとして読み込む。
 export function readSafeWorktreeTextFile(
 	filePath: string,
@@ -41,6 +56,11 @@ export function readSafeWorktreeTextFile(
 	) {
 		throw new Error(
 			`${flagName} に作業ディレクトリ外のファイルは指定できません。`,
+		);
+	}
+	if (isSensitiveWorktreePath(relative)) {
+		throw new Error(
+			`${flagName} に機密ファイルや内部ファイルは指定できません: ${filePath}`,
 		);
 	}
 	if (lstat.size > maxBytes) {

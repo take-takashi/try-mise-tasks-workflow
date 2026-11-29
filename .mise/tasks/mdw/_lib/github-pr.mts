@@ -100,10 +100,15 @@ function summarizeRestFailure(stdoutText, code, signal) {
 	return `GitHub API の呼び出しが終了コード ${code ?? signal} で失敗しました。gh の認証状態と通信環境を確認してください。`;
 }
 
-export async function githubApi(endpoint, args = [], input = "") {
+export async function githubApi(
+	endpoint,
+	args = [],
+	input = "",
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const { stdout, code, signal } = await runCommand(
 		["gh", "api", "--hostname", "github.com", endpoint, ...args],
-		{ input, timeout: 30, allowNonZero: true },
+		{ input, env, timeout: 30, allowNonZero: true },
 	);
 	const stdoutText = stdout.toString("utf8");
 	if (code !== 0) {
@@ -116,7 +121,11 @@ export async function githubApi(endpoint, args = [], input = "") {
 	}
 }
 
-export async function githubGraphql(query, variables = {}) {
+export async function githubGraphql(
+	query,
+	variables = {},
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const { stdout, code, signal } = await runCommand(
 		[
 			"gh",
@@ -131,6 +140,7 @@ export async function githubGraphql(query, variables = {}) {
 		],
 		{
 			input: JSON.stringify({ query, variables }),
+			env,
 			timeout: 30,
 			allowNonZero: true,
 		},
@@ -163,10 +173,18 @@ export async function githubGraphql(query, variables = {}) {
 
 export async function verifyOpenPullRequest(
 	url,
-	{ baseCommit, headCommit } = {},
+	{
+		baseCommit,
+		headCommit,
+		env = process.env,
+	}: {
+		baseCommit?: string;
+		headCommit?: string;
+		env?: NodeJS.ProcessEnv;
+	} = {},
 ) {
 	const parsed = parsePullRequestUrl(url);
-	const pr = await githubApi(parsed.endpoint);
+	const pr = await githubApi(parsed.endpoint, [], "", { env });
 	if (pr?.html_url?.toLowerCase() !== url.toLowerCase() || pr.state !== "open")
 		throw new Error(
 			"指定した URL のオープンな Pull Request を確認できません。",

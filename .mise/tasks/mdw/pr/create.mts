@@ -50,7 +50,7 @@ export async function run({
 		cwd,
 	});
 	// 同じヘッド・ベースに対するオープンな PR が既にあるか確認する。
-	const existing = await findExistingOpenPullRequest(context);
+	const existing = await findExistingOpenPullRequest(context, { env });
 	// --dry-run の場合はプッシュや PR 作成を行わず計画を返す。
 	if (dryRun) {
 		return {
@@ -80,7 +80,7 @@ export async function run({
 		};
 	}
 	// GitHub 上へ新しい Pull Request（--draft 指定時は Draft PR）を作成する。
-	const created = await createPullRequest(context, content, { draft });
+	const created = await createPullRequest(context, content, { draft, env });
 	return {
 		dry_run: false,
 		already_exists: false,

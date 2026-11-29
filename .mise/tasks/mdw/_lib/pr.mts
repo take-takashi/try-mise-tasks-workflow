@@ -237,12 +237,15 @@ export function resolvePrContent({
 	};
 }
 
-export async function findExistingOpenPullRequest(context: {
-	owner: string;
-	repo: string;
-	branch: string;
-	base: string;
-}) {
+export async function findExistingOpenPullRequest(
+	context: {
+		owner: string;
+		repo: string;
+		branch: string;
+		base: string;
+	},
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const query = new URLSearchParams({
 		state: "open",
 		head: `${context.owner}:${context.branch}`,
@@ -251,6 +254,9 @@ export async function findExistingOpenPullRequest(context: {
 	});
 	const list = await githubApi(
 		`repos/${context.owner}/${context.repo}/pulls?${query.toString()}`,
+		[],
+		"",
+		{ env },
 	);
 	if (!Array.isArray(list) || list.length === 0) return null;
 	const matched = list.find(
@@ -281,7 +287,10 @@ export async function pushCurrentBranch(
 export async function createPullRequest(
 	context: { owner: string; repo: string; branch: string; base: string },
 	content: { title: string; body: string },
-	{ draft = false } = {},
+	{
+		draft = false,
+		env = process.env,
+	}: { draft?: boolean; env?: NodeJS.ProcessEnv } = {},
 ) {
 	const created = await githubApi(
 		`repos/${context.owner}/${context.repo}/pulls`,
@@ -293,6 +302,7 @@ export async function createPullRequest(
 			base: context.base,
 			draft: Boolean(draft),
 		}),
+		{ env },
 	);
 	if (typeof created?.html_url !== "string") {
 		throw new Error("作成した Pull Request の URL を取得できませんでした。");
@@ -311,7 +321,10 @@ export async function markPullRequestReady(
 		draft: boolean;
 		nodeId: string | null;
 	},
-	{ dryRun = false } = {},
+	{
+		dryRun = false,
+		env = process.env,
+	}: { dryRun?: boolean; env?: NodeJS.ProcessEnv } = {},
 ) {
 	if (!target.draft) {
 		return {
@@ -336,9 +349,13 @@ export async function markPullRequestReady(
 			"Pull Request の node_id を取得できないため本番 PR 化できません。",
 		);
 	}
-	const data = await githubGraphql(markPullRequestReadyMutation, {
-		pullRequestId: target.nodeId,
-	});
+	const data = await githubGraphql(
+		markPullRequestReadyMutation,
+		{
+			pullRequestId: target.nodeId,
+		},
+		{ env },
+	);
 	const updated = data?.markPullRequestReadyForReview?.pullRequest;
 	if (updated?.isDraft !== false) {
 		throw new Error(
@@ -358,15 +375,22 @@ export function resolveMergeMethod(
 	flagValue: unknown,
 	env: NodeJS.ProcessEnv = process.env,
 ) {
-	const raw =
-		flagValue !== undefined &&
-		flagValue !== null &&
-		String(flagValue).trim() !== ""
-			? String(flagValue).trim()
-			: typeof env.MDW_PR_MERGE_METHOD === "string" &&
-					env.MDW_PR_MERGE_METHOD.trim() !== ""
-				? env.MDW_PR_MERGE_METHOD.trim()
-				: null;
+	let raw: string | null;
+	if (flagValue !== undefined && flagValue !== null) {
+		if (typeof flagValue !== "string" || !flagValue.trim()) {
+			throw new Error(
+				"--method に有効なマージ方式（squash / merge / rebase）を指定してください。",
+			);
+		}
+		raw = flagValue.trim();
+	} else if (
+		typeof env.MDW_PR_MERGE_METHOD === "string" &&
+		env.MDW_PR_MERGE_METHOD.trim() !== ""
+	) {
+		raw = env.MDW_PR_MERGE_METHOD.trim();
+	} else {
+		raw = null;
+	}
 	if (!raw) {
 		throw new Error(
 			"--method または MDW_PR_MERGE_METHOD でマージ方式（squash / merge / rebase）を指定してください。",
@@ -391,7 +415,10 @@ export async function mergePullRequest(
 		draft?: boolean;
 	},
 	method: "squash" | "merge" | "rebase",
-	{ dryRun = false } = {},
+	{
+		dryRun = false,
+		env = process.env,
+	}: { dryRun?: boolean; env?: NodeJS.ProcessEnv } = {},
 ) {
 	if (target.draft) {
 		throw new Error(
@@ -417,6 +444,7 @@ export async function mergePullRequest(
 			merge_method: method,
 			sha: target.headSha,
 		}),
+		{ env },
 	);
 	if (!response?.merged) {
 		throw new Error(

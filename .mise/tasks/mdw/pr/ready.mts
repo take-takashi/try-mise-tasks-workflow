@@ -28,9 +28,9 @@ export async function run({
 	const parsed = parsePullRequestUrl(pr);
 	await verifyPullRequestMatchesOrigin(parsed, { cwd, env });
 	// 対象のオープンな Pull Request と現在の Draft 状態を確認する。
-	const target = await verifyOpenPullRequest(pr);
+	const target = await verifyOpenPullRequest(pr, { env });
 	// Draft PR を本番 PR へ切り替える（既に Ready ならべき等に成功を返す）。
-	return markPullRequestReady(target, { dryRun });
+	return markPullRequestReady(target, { dryRun, env });
 }
 
 // タスクファイルを直接実行したときに、mise が渡した引数で run() を呼び出す。

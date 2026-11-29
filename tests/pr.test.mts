@@ -9,6 +9,9 @@ import {
 	resolveMergeMethod,
 	resolvePrContent,
 } from "../.mise/tasks/mdw/_lib/pr.mts";
+import { run as runPrCreate } from "../.mise/tasks/mdw/pr/create.mts";
+import { run as runPrMerge } from "../.mise/tasks/mdw/pr/merge.mts";
+import { run as runPrReady } from "../.mise/tasks/mdw/pr/ready.mts";
 
 const project = fileURLToPath(new URL("..", import.meta.url));
 
@@ -247,6 +250,14 @@ test("resolveMergeMethod と resolvePrContent の境界値・異常入力を単�
 		"merge",
 	);
 	assert.throws(() => resolveMergeMethod(undefined, {}), /マージ方式/);
+	assert.throws(
+		() => resolveMergeMethod("", { MDW_PR_MERGE_METHOD: "squash" }),
+		/--method に有効なマージ方式/,
+	);
+	assert.throws(
+		() => resolveMergeMethod("   ", { MDW_PR_MERGE_METHOD: "squash" }),
+		/--method に有効なマージ方式/,
+	);
 	assert.throws(() => resolveMergeMethod("fast-forward", {}), /不正です/);
 
 	const linked = resolvePrContent({
@@ -295,6 +306,30 @@ test("resolveMergeMethod と resolvePrContent の境界値・異常入力を単�
 			}),
 		/同時に指定できません/,
 	);
+
+	// 機密・内部ファイル（.env / .env.local / .mdw/models.local.env / .git/config）は --body-file に指定できない。
+	fs.writeFileSync(path.join(temp, ".env"), "SECRET=1\n");
+	fs.writeFileSync(path.join(temp, ".env.local"), "SECRET=2\n");
+	fs.mkdirSync(path.join(temp, ".mdw"), { recursive: true });
+	fs.writeFileSync(path.join(temp, ".mdw/models.local.env"), "TOKEN=3\n");
+	fs.mkdirSync(path.join(temp, ".git"), { recursive: true });
+	fs.writeFileSync(path.join(temp, ".git/config"), "[core]\n");
+	for (const sensitivePath of [
+		".env",
+		".env.local",
+		".mdw/models.local.env",
+		".git/config",
+	]) {
+		assert.throws(
+			() =>
+				resolvePrContent({
+					title: "ok",
+					bodyFile: sensitivePath,
+					root: temp,
+				}),
+			/機密ファイルや内部ファイル/,
+		);
+	}
 });
 
 test("既定の mdw:pr:create（--draft なし）で通常 PR を作成し、大文字小文字が異なる owner/repo の URL でも ready / merge できる", (t) => {
@@ -636,7 +671,7 @@ test("異常系（main・detached HEAD・未コミット・不正引数・別リ
 		callsBeforeCrossRepo,
 	);
 
-	// マージ方式未指定（--method も MDW_PR_MERGE_METHOD もなし）は拒否する。
+	// マージ方式未指定（--method も MDW_PR_MERGE_METHOD もなし）および明示的な --method "" は拒否する。
 	const missingMethod = runCmd(
 		[
 			"mise",
@@ -650,6 +685,39 @@ test("異常系（main・detached HEAD・未コミット・不正引数・別リ
 	);
 	assert.equal(missingMethod.status, 1);
 	assert.match(missingMethod.stderr, /MDW_PR_MERGE_METHOD/);
+
+	const emptyMethod = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:pr:merge",
+			"--pr",
+			"https://github.com/example/demo/pull/10",
+			"--method",
+			"",
+		],
+		root,
+		{ ...env, MDW_PR_MERGE_METHOD: "squash" },
+	);
+	assert.equal(emptyMethod.status, 1);
+	assert.match(emptyMethod.stderr, /--method に有効なマージ方式/);
+
+	// worktree 内の機密・内部ファイル（.git/config）は --body-file に指定できない。
+	const gitConfigBody = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:pr:create",
+			"--title",
+			"feat: sensitive body",
+			"--body-file",
+			".git/config",
+		],
+		root,
+		env,
+	);
+	assert.equal(gitConfigBody.status, 1);
+	assert.match(gitConfigBody.stderr, /機密ファイルや内部ファイル/);
 
 	// 不正な --pr URL を拒否する。
 	const badUrl = runCmd(
@@ -767,4 +835,28 @@ test("異常系（main・detached HEAD・未コミット・不正引数・別リ
 	);
 	assert.equal(nonGithubReady.status, 1);
 	assert.match(nonGithubReady.stderr, /GitHub リポジトリ.*特定できません/);
+});
+
+test("プログラムから run() へ渡した env が git と gh の両方に伝播する", async (t) => {
+	const { root, env } = setupFixture(t);
+	const created = await runPrCreate({
+		title: "feat(mdw): programmatic env",
+		body: "env 伝播テスト",
+		draft: true,
+		cwd: root,
+		env,
+	});
+	assert.equal(created.draft, true);
+	assert.equal(created.url, "https://github.com/example/demo/pull/10");
+
+	const ready = await runPrReady({ pr: created.url, cwd: root, env });
+	assert.equal(ready.ready, true);
+
+	const merged = await runPrMerge({
+		pr: created.url,
+		cwd: root,
+		env: { ...env, MDW_PR_MERGE_METHOD: "squash" },
+	});
+	assert.equal(merged.merged, true);
+	assert.equal(merged.method, "squash");
 });
