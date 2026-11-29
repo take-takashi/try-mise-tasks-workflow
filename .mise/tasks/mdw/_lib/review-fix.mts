@@ -22,6 +22,10 @@ const protectedTopLevelDirs = new Set([
 ]);
 export const writableDenyPaths = [
 	...protectedTopLevelDirs,
+	".mise/conf.d",
+	".mise/config.toml",
+	"mise/conf.d",
+	"mise/config.toml",
 	"mise.toml",
 	".mise.toml",
 	".env",
@@ -187,8 +191,22 @@ export function isProtectedPath(filePath) {
 	if (segments.some((part) => !part || part === "." || part === "..")) {
 		return true;
 	}
-	if (protectedTopLevelDirs.has(segments[0])) return true;
-	if (segments.includes(".git")) return true;
+	const lowerSegments = segments.map((part) => part.toLowerCase());
+	if (protectedTopLevelDirs.has(lowerSegments[0])) return true;
+	for (let index = 0; index < lowerSegments.length - 1; index++) {
+		if (lowerSegments[index] !== ".mise" && lowerSegments[index] !== "mise") {
+			continue;
+		}
+		const next = lowerSegments[index + 1];
+		if (
+			next === "conf.d" ||
+			(index + 1 === lowerSegments.length - 1 &&
+				/^config(?:\..+)?\.toml$/.test(next))
+		) {
+			return true;
+		}
+	}
+	if (lowerSegments.includes(".git")) return true;
 	const base = segments[segments.length - 1].toLowerCase();
 	if (
 		base === "mise.toml" ||
