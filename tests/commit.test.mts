@@ -57,6 +57,10 @@ test("Conventional Commits 形式・禁止パス・CLI 引数パースを単体�
 		validateCommitMessage("docs: ドキュメントを更新する\n\n詳細な説明。"),
 		"docs: ドキュメントを更新する\n\n詳細な説明。",
 	);
+	assert.equal(
+		validateCommitMessage("fix(mdw): CRLF 正規化\r\n\r\n本文。"),
+		"fix(mdw): CRLF 正規化\n\n本文。",
+	);
 	assert.throws(
 		() => validateCommitMessage("機能追加"),
 		/Conventional Commits/,
@@ -71,6 +75,10 @@ test("Conventional Commits 形式・禁止パス・CLI 引数パースを単体�
 	);
 	assert.throws(() => validateCommitMessage("   "), /空です/);
 	assert.throws(() => validateCommitMessage("feat: bad\x00char"), /制御文字/);
+	assert.throws(
+		() => validateCommitMessage("feat: \r単独CRを含む"),
+		/制御文字/,
+	);
 
 	assert.equal(isBlockedCommitPath(".env"), true);
 	assert.equal(isBlockedCommitPath("sub/.env.local"), true);
@@ -126,10 +134,14 @@ test("明示パス指定で対象のみコミットし、未指定の一時フ�
 	assert.equal(runCmd(["git", "rev-parse", "HEAD"], root), headBefore);
 	assert.equal(runCmd(["git", "diff", "--cached", "--name-only"], root), "");
 
-	// サブディレクトリから相対パス指定でコミットし、一時ファイルを巻き込まない。
+	// サブディレクトリから相対パス指定・worktree 親階層の --message-file でコミットし、一時ファイルを巻き込まない。
+	fs.writeFileSync(
+		path.join(root, "parent-msg.txt"),
+		"feat(sub): 対象ファイルを追加する\n",
+	);
 	const committed = await runCommit({
 		cwd: path.join(root, "sub"),
-		message: "feat(sub): 対象ファイルを追加する",
+		messageFile: "../parent-msg.txt",
 		files: ["target.txt"],
 	});
 	assert.equal(committed.dry_run, false);
@@ -179,13 +191,23 @@ test("明示パス指定で対象のみコミットし、未指定の一時フ�
 	);
 });
 
-test("--message 省略時に代替 AI CLI からメッセージを生成してコミットする", async (t) => {
+test("--message 省略時に代替 AI CLI からメッセージを生成し、リトライや失敗時にインデックスを汚さない", async (t) => {
 	const { temp, root } = createRepo(t);
 	const bin = path.join(temp, "fake-ai");
 	fs.mkdirSync(bin);
+	const counterFile = path.join(temp, "count.txt");
+	fs.writeFileSync(counterFile, "0");
+	// 1 回目は不正形式を返し、2 回目で有効な Conventional Commits を返すリトライ検証用 CLI。
 	fs.writeFileSync(
 		path.join(bin, "agy"),
-		'#!/usr/bin/env node\nif (process.argv[2] === "models") { console.log("gemini-3.8-flash-medium"); process.exit(0); } process.stdout.write(JSON.stringify({status:"SUCCESS",structured_output:{message:"docs(readme): 自動生成されたメッセージで更新する"}}));\n',
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv[2] === "models") { console.log("gemini-3.8-flash-medium"); process.exit(0); }
+const n = Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(counterFile)}, String(n));
+const msg = n === 1 ? "invalid message without type" : "docs(readme): リトライ後に生成されたメッセージ";
+process.stdout.write(JSON.stringify({ status: "SUCCESS", structured_output: { message: msg } }));
+`,
 		{ mode: 0o755 },
 	);
 	fs.writeFileSync(path.join(root, "keep.txt"), "ai commit\n");
@@ -205,12 +227,26 @@ test("--message 省略時に代替 AI CLI からメッセージを生成して�
 	assert.equal(result.generated_message, true);
 	assert.equal(
 		result.message,
-		"docs(readme): 自動生成されたメッセージで更新する",
+		"docs(readme): リトライ後に生成されたメッセージ",
 	);
 	assert.deepEqual(result.paths, ["keep.txt"]);
+	assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
+
+	// 3 回すべて不正出力を返す CLI ではエラー終了し、未ステージファイルをステージして汚さない。
+	fs.writeFileSync(
+		path.join(bin, "agy"),
+		'#!/usr/bin/env node\nif (process.argv[2] === "models") { console.log("gemini-3.8-flash-medium"); process.exit(0); } process.stdout.write(JSON.stringify({ status: "SUCCESS", structured_output: { message: "bad" } }));\n',
+		{ mode: 0o755 },
+	);
+	fs.writeFileSync(path.join(root, "keep.txt"), "ai fail\n");
+	await assert.rejects(
+		runCommit({ cwd: root, files: ["keep.txt"], env }),
+		/コミットメッセージを生成できません/,
+	);
+	assert.equal(runCmd(["git", "diff", "--cached", "--name-only"], root), "");
 });
 
-test("main ブランチ・変更なし・存在しないパス・外部パス・秘密ファイル・同時指定を拒否する", async (t) => {
+test("安全境界・異常系・pathspec 注入・事前ステージ混入・インデックス非汚染を検証する", async (t) => {
 	const { temp, root: mainRoot } = createRepo(t, { branch: "main" });
 	fs.writeFileSync(path.join(mainRoot, "keep.txt"), "on main\n");
 	await assert.rejects(
@@ -222,44 +258,131 @@ test("main ブランチ・変更なし・存在しないパス・外部パス・
 		/main ブランチ/,
 	);
 
+	// detached HEAD 拒否
+	const headSha = runCmd(["git", "rev-parse", "HEAD"], mainRoot);
+	runCmd(["git", "checkout", "-q", "--detach", headSha], mainRoot);
+	await assert.rejects(
+		runCommit({
+			cwd: mainRoot,
+			message: "feat: detached",
+			files: ["keep.txt"],
+		}),
+		/detached HEAD/,
+	);
+
 	const { root } = createRepo(t);
 	// 変更なし
 	await assert.rejects(
 		runCommit({ cwd: root, message: "chore: empty" }),
 		/コミット対象の変更がありません/,
 	);
-	// 存在しないパス
-	await assert.rejects(
-		runCommit({
-			cwd: root,
-			message: "chore: missing",
-			files: ["no-such-file.txt"],
-		}),
-		/見つかりません/,
-	);
-	// 作業ツリー外パス
+	// 存在しないパスおよび Git pathspec magic / glob 注入を拒否する。
+	for (const badPath of [
+		"no-such-file.txt",
+		":(top)",
+		":(glob)**/*",
+		"*.txt",
+	]) {
+		await assert.rejects(
+			runCommit({
+				cwd: root,
+				message: "chore: bad pathspec",
+				files: [badPath],
+			}),
+			/見つかりません/,
+		);
+	}
+
+	// 作業ツリー外パス・外部を指すシンボリックリンク・壊れたシンボリックリンクを拒否する。
 	const outside = path.join(temp, "outside.txt");
 	fs.writeFileSync(outside, "secret\n");
 	await assert.rejects(
-		runCommit({
-			cwd: root,
-			message: "chore: escape",
-			files: [outside],
-		}),
+		runCommit({ cwd: root, message: "chore: escape", files: [outside] }),
 		/作業ツリー外/,
 	);
-	// 秘密ファイル
-	fs.writeFileSync(path.join(root, ".env"), "SECRET=1\n");
+	fs.symlinkSync(outside, path.join(root, "escape-link.txt"));
 	await assert.rejects(
 		runCommit({
 			cwd: root,
-			message: "chore: env",
-			files: [".env"],
+			message: "chore: symlink escape",
+			files: ["escape-link.txt"],
 		}),
+		/作業ツリー外/,
+	);
+	fs.rmSync(path.join(root, "escape-link.txt"));
+
+	fs.symlinkSync(
+		path.join(root, "nonexistent"),
+		path.join(root, "dangling.txt"),
+	);
+	await assert.rejects(
+		runCommit({
+			cwd: root,
+			message: "chore: dangling",
+			files: ["dangling.txt"],
+		}),
+		/壊れたシンボリックリンク/,
+	);
+	fs.rmSync(path.join(root, "dangling.txt"));
+
+	// --message-file の異常系（シンボリックリンク・外部パス・上限超過）を拒否する。
+	fs.writeFileSync(path.join(root, "keep.txt"), "msg-file checks\n");
+	fs.symlinkSync(outside, path.join(root, "msg-link.txt"));
+	await assert.rejects(
+		runCommit({ cwd: root, messageFile: "msg-link.txt", files: ["keep.txt"] }),
+		/通常ファイル/,
+	);
+	fs.rmSync(path.join(root, "msg-link.txt"));
+	await assert.rejects(
+		runCommit({ cwd: root, messageFile: outside, files: ["keep.txt"] }),
+		/作業ディレクトリ外/,
+	);
+	fs.writeFileSync(
+		path.join(root, "huge-msg.txt"),
+		"feat: " + "a".repeat(70000),
+	);
+	await assert.rejects(
+		runCommit({ cwd: root, messageFile: "huge-msg.txt", files: ["keep.txt"] }),
+		/サイズが上限/,
+	);
+	fs.rmSync(path.join(root, "huge-msg.txt"));
+
+	// 不正メッセージ指定時に git add を実行せずインデックスを汚さない。
+	await assert.rejects(
+		runCommit({ cwd: root, message: "not conventional", files: ["keep.txt"] }),
+		/Conventional Commits/,
+	);
+	assert.equal(runCmd(["git", "diff", "--cached", "--name-only"], root), "");
+
+	// 明示パス指定時に指定外ファイルが事前ステージされている場合は拒否する。
+	fs.writeFileSync(path.join(root, "other.txt"), "other\n");
+	runCmd(["git", "add", "other.txt"], root);
+	await assert.rejects(
+		runCommit({
+			cwd: root,
+			message: "feat: explicit only",
+			files: ["keep.txt"],
+		}),
+		/指定外のファイルが既にステージ/,
+	);
+	runCmd(["git", "reset", "-q", "HEAD", "--", "other.txt"], root);
+	fs.rmSync(path.join(root, "other.txt"));
+
+	// 秘密ファイル（明示指定および事前ステージ済みの両方）を拒否する。
+	fs.writeFileSync(path.join(root, ".env"), "SECRET=1\n");
+	await assert.rejects(
+		runCommit({ cwd: root, message: "chore: env", files: [".env"] }),
 		/コミット禁止対象/,
 	);
-	// --message と --message-file の同時指定
-	fs.writeFileSync(path.join(root, "keep.txt"), "both\n");
+	runCmd(["git", "add", "-f", ".env"], root);
+	await assert.rejects(
+		runCommit({ cwd: root, message: "chore: staged env" }),
+		/秘密情報または保護対象/,
+	);
+	runCmd(["git", "reset", "-q", "HEAD", "--", ".env"], root);
+	fs.rmSync(path.join(root, ".env"));
+
+	// --message と --message-file の同時指定を拒否する。
 	fs.writeFileSync(path.join(root, "msg.txt"), "chore: file\n");
 	await assert.rejects(
 		runCommit({

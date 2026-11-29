@@ -3,11 +3,12 @@ import path from "node:path";
 
 const defaultMaxTextFileBytes = 65536;
 
-// 作業ディレクトリ配下の通常ファイルのみを安全に UTF-8 テキストとして読み込む。
+// 作業ディレクトリ（または指定したルート境界）配下の通常ファイルのみを安全に UTF-8 テキストとして読み込む。
 export function readSafeWorktreeTextFile(
 	filePath: string,
 	cwd: string,
 	{
+		rootDir = cwd,
 		flagName = "--file",
 		label = "テキストファイル",
 		maxBytes = defaultMaxTextFileBytes,
@@ -16,8 +17,9 @@ export function readSafeWorktreeTextFile(
 	if (typeof filePath !== "string" || !filePath.trim()) {
 		throw new Error(`${flagName} には空でないファイルパスを指定してください。`);
 	}
-	const base = fs.realpathSync(cwd);
-	const resolved = path.resolve(base, filePath);
+	const resolveBase = fs.realpathSync(cwd);
+	const boundaryBase = fs.realpathSync(rootDir);
+	const resolved = path.resolve(resolveBase, filePath);
 	let lstat: fs.Stats;
 	try {
 		lstat = fs.lstatSync(resolved);
@@ -30,7 +32,7 @@ export function readSafeWorktreeTextFile(
 		);
 	}
 	const realFile = fs.realpathSync(resolved);
-	const relative = path.relative(base, realFile);
+	const relative = path.relative(boundaryBase, realFile);
 	if (
 		!relative ||
 		relative === ".." ||

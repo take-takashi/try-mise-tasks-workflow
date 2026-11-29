@@ -12,7 +12,7 @@ const maxDiffCharsForAi = 16000;
 function hasForbiddenControlChar(text: string) {
 	for (let index = 0; index < text.length; index++) {
 		const code = text.charCodeAt(index);
-		if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
+		if (code === 0x09 || code === 0x0a) continue;
 		if (code <= 0x1f || code === 0x7f) return true;
 	}
 	return false;
@@ -119,7 +119,11 @@ async function runGit(
 ) {
 	const result = await runCommand(["git", ...args], {
 		cwd,
-		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
+		env: {
+			...env,
+			GIT_TERMINAL_PROMPT: "0",
+			GIT_LITERAL_PATHSPECS: "1",
+		},
 		input,
 		timeout: 30,
 		allowNonZero: true,
@@ -199,7 +203,15 @@ function assertNoSymlinkEscape(
 			throw error;
 		}
 		if (stats.isSymbolicLink()) {
-			const linkReal = fs.realpathSync(current);
+			let linkReal: string;
+			try {
+				linkReal = fs.realpathSync(current);
+			} catch (error) {
+				if (error?.code === "ENOENT") {
+					throw new Error(`壊れたシンボリックリンクは指定できません: ${raw}`);
+				}
+				throw error;
+			}
 			assertPathInsideRoot(realRoot, linkReal, raw);
 		}
 	}
@@ -268,15 +280,47 @@ async function listStagedPaths(root: string, env: NodeJS.ProcessEnv) {
 	return out.split("\0").filter(Boolean);
 }
 
-async function listChangedPathsForDryRun(
+function isWithinTargets(filePath: string, targetPaths: string[]) {
+	return targetPaths.some(
+		(target) => filePath === target || filePath.startsWith(`${target}/`),
+	);
+}
+
+function assertNoBlockedPaths(paths: string[]) {
+	for (const item of paths) {
+		if (isBlockedCommitPath(item)) {
+			throw new Error(
+				`秘密情報または保護対象のファイルがコミット対象に含まれています: ${item}`,
+			);
+		}
+	}
+}
+
+export async function planCommitPaths(
 	root: string,
 	targetPaths: string[],
-	env: NodeJS.ProcessEnv,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ) {
 	const staged = await listStagedPaths(root, env);
 	if (targetPaths.length === 0) {
+		if (staged.length === 0) {
+			throw new Error(
+				"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
+			);
+		}
+		assertNoBlockedPaths(staged);
 		return staged;
 	}
+
+	const unexpectedStaged = staged.filter(
+		(item) => !isWithinTargets(item, targetPaths),
+	);
+	if (unexpectedStaged.length > 0) {
+		throw new Error(
+			`指定外のファイルが既にステージされています: ${unexpectedStaged.join(", ")}。先にステージを解除するか対象に含めてください。`,
+		);
+	}
+
 	const out = (
 		await runGit(
 			[
@@ -301,17 +345,14 @@ async function listChangedPathsForDryRun(
 			index++;
 		}
 	}
-	return [...new Set([...staged, ...dirty])].sort();
-}
-
-function assertNoBlockedPaths(paths: string[]) {
-	for (const item of paths) {
-		if (isBlockedCommitPath(item)) {
-			throw new Error(
-				`秘密情報または保護対象のファイルがステージに含まれています: ${item}`,
-			);
-		}
+	const planned = [...new Set([...staged, ...dirty])].sort();
+	if (planned.length === 0) {
+		throw new Error(
+			"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
+		);
 	}
+	assertNoBlockedPaths(planned);
+	return planned;
 }
 
 async function buildDiffSummaryForAi({
@@ -425,6 +466,7 @@ export async function resolveCommitMessage({
 	}
 	if (hasMessageFile) {
 		const content = readSafeWorktreeTextFile(messageFile, cwd, {
+			rootDir: root,
 			flagName: "--message-file",
 			label: "コミットメッセージファイル",
 		});
@@ -439,71 +481,11 @@ export async function resolveCommitMessage({
 	return { message: generatedMessage, generated: true };
 }
 
-export async function commitChanges({
-	message,
-	messageFile,
-	files = [],
-	dryRun = false,
-	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
-	env = process.env,
-}: {
-	message?: string;
-	messageFile?: string;
-	files?: string[];
-	dryRun?: boolean;
-	cwd?: string;
-	env?: NodeJS.ProcessEnv;
-} = {}) {
-	const { root, branch } = await resolveCommitContext({ cwd, env });
-	const targetPaths = await resolveTargetPaths(files, { root, cwd, env });
-
-	const plannedPaths = await listChangedPathsForDryRun(root, targetPaths, env);
-	if (plannedPaths.length === 0) {
-		throw new Error(
-			"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
-		);
-	}
-	assertNoBlockedPaths(plannedPaths);
-
-	if (dryRun) {
-		const { message: resolvedMessage, generated } = await resolveCommitMessage({
-			message,
-			messageFile,
-			root,
-			cwd,
-			paths: plannedPaths,
-			stagedOnly: targetPaths.length === 0,
-			env,
-		});
-		return {
-			dry_run: true,
-			branch,
-			commit_sha: null,
-			message: resolvedMessage,
-			generated_message: generated,
-			paths: plannedPaths,
-		};
-	}
-
-	// メッセージが明示指定されている場合はステージ前に形式を検証し、不正入力でインデックスを汚さない。
-	let prevalidatedMessage: string | undefined;
-	if (
-		(message !== undefined && message !== null) ||
-		(messageFile !== undefined && messageFile !== null)
-	) {
-		prevalidatedMessage = (
-			await resolveCommitMessage({
-				message,
-				messageFile,
-				root,
-				cwd,
-				paths: targetPaths,
-				stagedOnly: targetPaths.length === 0,
-				env,
-			})
-		).message;
-	}
-
+export async function stageTargetPaths(
+	root: string,
+	targetPaths: string[],
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	if (targetPaths.length > 0) {
 		await runGit(["add", "-A", "--", ...targetPaths], { cwd: root, env });
 	}
@@ -513,36 +495,31 @@ export async function commitChanges({
 			"コミット対象の変更がありません（対象ファイルを指定するか、変更をステージしてください）。",
 		);
 	}
+	if (targetPaths.length > 0) {
+		const unexpected = stagedPaths.filter(
+			(item) => !isWithinTargets(item, targetPaths),
+		);
+		if (unexpected.length > 0) {
+			throw new Error(
+				`指定外のファイルがステージに含まれています: ${unexpected.join(", ")}。`,
+			);
+		}
+	}
 	assertNoBlockedPaths(stagedPaths);
+	return stagedPaths;
+}
 
-	const finalMessage =
-		prevalidatedMessage !== undefined
-			? { message: prevalidatedMessage, generated: false }
-			: await resolveCommitMessage({
-					root,
-					cwd,
-					paths: stagedPaths,
-					stagedOnly: true,
-					env,
-				});
-
+export async function executeCommit(
+	root: string,
+	message: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	await runGit(["commit", "-F", "-"], {
 		cwd: root,
 		env,
-		input: `${finalMessage.message}\n`,
+		input: `${message}\n`,
 	});
-	const commitSha = (
-		await runGit(["rev-parse", "HEAD"], { cwd: root, env })
-	).stdout
+	return (await runGit(["rev-parse", "HEAD"], { cwd: root, env })).stdout
 		.toString("utf8")
 		.trim();
-
-	return {
-		dry_run: false,
-		branch,
-		commit_sha: commitSha,
-		message: finalMessage.message,
-		generated_message: finalMessage.generated,
-		paths: stagedPaths,
-	};
 }
