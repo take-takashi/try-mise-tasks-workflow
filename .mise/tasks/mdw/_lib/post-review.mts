@@ -55,7 +55,10 @@ export function parseDiffLineRanges(diffText) {
 	return ranges;
 }
 
-export async function collectDiffLineRanges(target, { cwd }) {
+export async function collectDiffLineRanges(
+	target,
+	{ cwd, env = process.env }: { cwd?: string; env?: NodeJS.ProcessEnv },
+) {
 	const { stdout } = await runCommand(
 		[
 			"git",
@@ -78,7 +81,7 @@ export async function collectDiffLineRanges(target, { cwd }) {
 			target.head_commit,
 			"--",
 		],
-		{ cwd, timeout: 30 },
+		{ cwd, env, timeout: 30 },
 	);
 	return parseDiffLineRanges(stdout.toString("utf8"));
 }
@@ -90,10 +93,15 @@ function isLineInDiff(diffRanges, file, line) {
 	return entries.some((range) => line >= range.start && line <= range.end);
 }
 
-export async function verifyPullRequest(url, target) {
+export async function verifyPullRequest(
+	url,
+	target,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const verified = await verifyOpenPullRequest(url, {
 		baseCommit: target.base_commit,
 		headCommit: target.head_commit,
+		env,
 	});
 	return {
 		endpoint: `${verified.endpoint}/reviews`,
@@ -192,13 +200,20 @@ function normalizeReviewComments(comments) {
 		);
 }
 
-async function matchesExistingComments(endpoint, reviewId, expectedComments) {
+async function matchesExistingComments(
+	endpoint,
+	reviewId,
+	expectedComments,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	if (reviewId === undefined || reviewId === null)
 		return expectedComments.length === 0;
-	const pages = await githubApi(`${endpoint}/${reviewId}/comments`, [
-		"--paginate",
-		"--slurp",
-	]);
+	const pages = await githubApi(
+		`${endpoint}/${reviewId}/comments`,
+		["--paginate", "--slurp"],
+		"",
+		{ env },
+	);
 	const actual = pages.flat();
 	return isDeepStrictEqual(
 		normalizeReviewComments(actual),
@@ -206,13 +221,19 @@ async function matchesExistingComments(endpoint, reviewId, expectedComments) {
 	);
 }
 
-export async function postReview({ endpoint, head }, payload) {
+export async function postReview(
+	{ endpoint, head },
+	payload,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const body = typeof payload === "string" ? payload : payload.body;
 	const comments = typeof payload === "string" ? [] : (payload.comments ?? []);
 	const fallbackCount =
 		typeof payload === "string" ? 0 : (payload.fallbackCount ?? 0);
 
-	const pages = await githubApi(endpoint, ["--paginate", "--slurp"]);
+	const pages = await githubApi(endpoint, ["--paginate", "--slurp"], "", {
+		env,
+	});
 	const candidates = pages
 		.flat()
 		.filter(
@@ -222,7 +243,9 @@ export async function postReview({ endpoint, head }, payload) {
 				item.body === body,
 		);
 	for (const existing of candidates) {
-		if (await matchesExistingComments(endpoint, existing.id, comments)) {
+		if (
+			await matchesExistingComments(endpoint, existing.id, comments, { env })
+		) {
 			return {
 				url: existing.html_url,
 				alreadyPosted: true,
@@ -242,6 +265,7 @@ export async function postReview({ endpoint, head }, payload) {
 		endpoint,
 		["--method", "POST", "--input", "-"],
 		JSON.stringify(requestBody),
+		{ env },
 	);
 	if (typeof result?.html_url !== "string")
 		throw new Error("GitHub からレビューの URL が返されませんでした。");

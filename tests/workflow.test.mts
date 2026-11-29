@@ -510,4 +510,72 @@ test("異常系（docs:validate 失敗・merge 障害時の worktree 保護・�
 	assert.match(failedShip.stderr, /Merge blocked/);
 	// worktree が削除されずに残っていること。
 	assert.equal(fs.existsSync(wtPath), true);
+
+	// 不正引数を拒否する（mdw:start）。
+	const startBoth = runCmd(
+		["mise", "run", "mdw:start", "--issue", "10", "--text", "both"],
+		root,
+		env,
+	);
+	assert.equal(startBoth.status, 1);
+
+	const startNeither = runCmd(["mise", "run", "mdw:start"], root, env);
+	assert.equal(startNeither.status, 1);
+
+	// 不正引数を拒否する（mdw:submit: 不明フラグ・不正 --tier・--title 欠落はコミット前に失敗）。
+	const wtEnv = { ...env, MISE_TRUSTED_CONFIG_PATHS: `${root}:${wtPath}` };
+	const submitUnknownFlag = runCmd(
+		["mise", "run", "mdw:submit", "--title", "feat: bad", "--unknown-flag"],
+		wtPath,
+		wtEnv,
+	);
+	assert.equal(submitUnknownFlag.status, 1);
+
+	const submitBadTier = runCmd(
+		["mise", "run", "mdw:submit", "--title", "feat: bad", "--tier", "ultra"],
+		wtPath,
+		wtEnv,
+	);
+	assert.equal(submitBadTier.status, 1);
+
+	const headBeforeInvalidSubmit = runCmd(
+		["git", "rev-parse", "HEAD"],
+		wtPath,
+		env,
+	).stdout.trim();
+	fs.writeFileSync(path.join(wtPath, "dirty.txt"), "uncommitted\n");
+	const submitMissingTitle = runCmd(
+		["mise", "run", "mdw:submit", "--message", "feat: no title", "dirty.txt"],
+		wtPath,
+		wtEnv,
+	);
+	assert.equal(submitMissingTitle.status, 1);
+	assert.match(submitMissingTitle.stderr, /--title/);
+	assert.equal(
+		runCmd(["git", "rev-parse", "HEAD"], wtPath, env).stdout.trim(),
+		headBeforeInvalidSubmit,
+	);
+
+	// 不正引数・dirty worktree をマージ前に拒否する（mdw:ship）。
+	const shipMissingTarget = runCmd(
+		["mise", "run", "mdw:ship", "--pr", submitted.pr.url],
+		root,
+		env,
+	);
+	assert.equal(shipMissingTarget.status, 1);
+
+	state.failMode = null;
+	state.prReadyCalled = false;
+	state.prMergeCalled = false;
+	fs.writeFileSync(stateFile, JSON.stringify(state));
+
+	const shipDirtyWorktree = runCmd(
+		["mise", "run", "mdw:ship", "--pr", submitted.pr.url, wtPath],
+		root,
+		env,
+	);
+	assert.equal(shipDirtyWorktree.status, 1);
+	const afterDirtyShip = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+	assert.notEqual(afterDirtyShip.prReadyCalled, true);
+	assert.notEqual(afterDirtyShip.prMergeCalled, true);
 });

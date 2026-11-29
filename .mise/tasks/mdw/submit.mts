@@ -16,8 +16,11 @@
 //USAGE flag "--dry-run" help="外部書き込みを行わず計画だけを表示する"
 //USAGE arg "[files]..." var=#true help="コミット対象のファイルパス（省略時はステージ済み変更があればコミット）"
 
+import fs from "node:fs";
 import { normalizeTier } from "./_lib/agent-client.mts";
 import { cli, isMainModule } from "./_lib/cli.mts";
+import { runCommand } from "./_lib/command.mts";
+import { resolvePrContent, validateBaseBranch } from "./_lib/pr.mts";
 import { parseReviewRoles } from "./_lib/review-data.mts";
 import {
 	countReviewFindings,
@@ -68,9 +71,18 @@ export async function run({
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 } = {}) {
-	// レビュー用の観点と難易度ティアを事前に検証する。
+	// レビュー用の観点と難易度ティア、および PR 引数を事前に検証する。
 	const selectedRoles = parseReviewRoles(roles);
 	const requestedTier = normalizeTier(tier);
+	validateBaseBranch(base);
+	const root = fs.realpathSync(
+		(
+			await runCommand(["git", "rev-parse", "--show-toplevel"], { cwd, env })
+		).stdout
+			.toString("utf8")
+			.trim(),
+	);
+	resolvePrContent({ title, body, bodyFile, issue, root, cwd });
 
 	// 1. docs/ 配下と docs:validate がある場合は事前に仕様・testent の整合を検証する。
 	const docs = await runDocsValidationIfPresent(cwd, {
@@ -145,10 +157,10 @@ export async function run({
 	let judge: { total: number; accepted: number } | null = null;
 	let post: unknown = null;
 	if (findingsCount > 0) {
-		const judged = await runJudgeInWorkspace(cwd);
+		const judged = await runJudgeInWorkspace(cwd, { env });
 		judge = { total: judged.total, accepted: judged.accepted };
 		if (judged.accepted > 0) {
-			post = await runPost({ pr: pr.url, dryRun: false });
+			post = await runPost({ pr: pr.url, dryRun: false, cwd, env });
 		}
 	}
 

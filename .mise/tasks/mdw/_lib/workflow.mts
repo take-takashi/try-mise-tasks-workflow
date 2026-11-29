@@ -135,10 +135,13 @@ export function countReviewFindings(summary: {
 	);
 }
 
-export async function runJudgeInWorkspace(cwd: string) {
+export async function runJudgeInWorkspace(
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const workspace = await ReviewWorkspace.discover(cwd);
 	const input = await loadReviewInput(workspace);
-	const evaluation = await judgeFindings(input);
+	const evaluation = await judgeFindings({ ...input, env });
 	saveJudgment(input, evaluation);
 	const acceptedCount = evaluation.decisions.filter(
 		(item) => item.verdict === "accepted",
@@ -148,25 +151,4 @@ export async function runJudgeInWorkspace(cwd: string) {
 		accepted: acceptedCount,
 		decisions: evaluation.decisions,
 	};
-}
-
-export async function fastForwardMain(
-	cwd: string,
-	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
-) {
-	const result = await runCommand(["git", "pull", "--ff-only"], {
-		cwd,
-		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
-		timeout: 60,
-		allowNonZero: true,
-	});
-	if (result.code !== 0) {
-		const detail = (
-			result.stderr.toString("utf8") || result.stdout.toString("utf8")
-		).trim();
-		throw new Error(
-			`main の fast-forward 更新に失敗しました${detail ? `: ${detail}` : ""}。`,
-		);
-	}
-	return true;
 }

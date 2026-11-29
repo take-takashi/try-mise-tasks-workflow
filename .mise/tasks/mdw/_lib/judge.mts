@@ -110,11 +110,16 @@ function validateDecisions(decisions, candidates) {
 	return candidates.map(({ id }) => byId.get(id));
 }
 
-export async function judgeFindings({ target, candidates, workspace }) {
+export async function judgeFindings({
+	target,
+	candidates,
+	workspace,
+	env = process.env,
+}) {
 	if (!candidates.length)
 		return { judge: null, limitations: [], decisions: [] };
 
-	const agent = new AgentClient({ cwd: workspace.root });
+	const agent = new AgentClient({ cwd: workspace.root, environment: env });
 	await agent.check(["judge"]);
 	const settings = agent.config("judge");
 	const { provider, model } = settings;
@@ -150,8 +155,10 @@ export function saveJudgment({ workspace, target, source }, evaluation) {
 	});
 }
 
-export async function loadJudgedReview() {
-	const input = await loadReviewInput();
+export async function loadJudgedReview({ cwd }: { cwd?: string } = {}) {
+	const input = await loadReviewInput(
+		cwd ? await ReviewWorkspace.discover(cwd) : undefined,
+	);
 	const report = input.workspace.read("judged.json");
 	if (
 		report?.source_sha256 !== input.source ||

@@ -15,21 +15,32 @@ import {
 	verifyPullRequest,
 } from "../_lib/post-review.mts";
 
-export async function run({ pr, dryRun = false } = {}) {
+export async function run({
+	pr,
+	dryRun = false,
+	cwd,
+	env = process.env,
+}: {
+	pr?: string;
+	dryRun?: boolean;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+} = {}) {
 	// 評価結果が、現在の集約済みレビューに基づいていることを確認する。
-	const report = await loadJudgedReview();
+	const report = await loadJudgedReview({ cwd });
 	// 対象コミット間の差分ハンク行範囲を取得し、インライン投稿できる行を判定する。
 	const diffRanges = await collectDiffLineRanges(report.target, {
 		cwd: report.workspace.root,
+		env,
 	});
 	// 採用した指摘をインラインコメントと本文フォールバックへ組み立てる。
 	const payload = renderReview(report, { diffRanges });
 	// プレビューの場合は、組み立てた内容を呼び出し元に返す。
 	if (dryRun) return { ...payload, preview: formatDryRunReview(payload) };
 	// 投稿先の PR と、レビューしたベースとヘッドが一致することを確認する。
-	const target = await verifyPullRequest(pr, report.target);
+	const target = await verifyPullRequest(pr, report.target, { env });
 	// レビュー対象のコミットに紐づくインラインコメント付きレビューとして投稿する。
-	return postReview(target, payload);
+	return postReview(target, payload, { env });
 }
 
 // タスクファイルを直接実行したときに、mise が渡した引数で run() を呼び出す。

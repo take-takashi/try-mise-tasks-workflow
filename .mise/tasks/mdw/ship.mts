@@ -9,7 +9,6 @@
 
 import { cli, isMainModule } from "./_lib/cli.mts";
 import { resolveMergeMethod } from "./_lib/pr.mts";
-import { fastForwardMain } from "./_lib/workflow.mts";
 import {
 	getCleanHead,
 	repository,
@@ -40,7 +39,7 @@ export async function run({
 	env?: NodeJS.ProcessEnv;
 } = {}) {
 	if (!target) throw new Error("削除する worktree を指定してください。");
-	// マージ方式と掃除対象パスを事前に検証する。
+	// マージ方式・掃除対象パス・ローカル worktree の状態を事前に検証する。
 	const resolvedMethod = resolveMergeMethod(method, env);
 	const cleanReviews = !noCleanReviews;
 	const allowedIgnored = resolveCleanIgnoredPaths({
@@ -48,15 +47,15 @@ export async function run({
 		cleanReviews,
 		env,
 	});
+	const { root, items } = repository(cwd);
+	const worktree = resolveCleanupTarget({ target, cwd, root, items });
+	const { cleanableIgnored } = getCleanHead(worktree.path, allowedIgnored);
 
 	// 1. Draft PR であれば本番 PR（Ready for review）へ切り替える。
 	const ready = await runPrReady({ pr, dryRun, cwd, env });
 
 	// --dry-run の場合は、PR が本番化予定であることを前提にマージ計画と cleanup 事前確認結果を返す。
 	if (dryRun) {
-		const { root, items } = repository(cwd);
-		const worktree = resolveCleanupTarget({ target, cwd, root, items });
-		const { cleanableIgnored } = getCleanHead(worktree.path, allowedIgnored);
 		return {
 			dry_run: true,
 			ready,
@@ -86,10 +85,7 @@ export async function run({
 		env,
 	});
 
-	// 3. 親チェックアウトの main を最新化する。
-	const mainUpdated = await fastForwardMain(cwd, { env });
-
-	// 4. マージ済み確認後、許可された生成物を掃除して worktree とローカルブランチを削除する。
+	// 3. 親チェックアウトの main 最新化・許可された生成物の掃除・worktree とローカルブランチ削除を実行する。
 	const cleanup = cleanupWorktree({
 		target,
 		cwd,
@@ -103,7 +99,7 @@ export async function run({
 		dry_run: false,
 		ready,
 		merge,
-		main_updated: mainUpdated,
+		main_updated: true,
 		cleanup,
 	};
 }
