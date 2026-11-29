@@ -4,10 +4,29 @@
 //USAGE flag "--dry-run" help="外部書き込みを行わず対象状態だけを表示する"
 
 import { cli, isMainModule } from "../_lib/cli.mts";
-import { verifyOpenPullRequest } from "../_lib/github-pr.mts";
-import { markPullRequestReady } from "../_lib/pr.mts";
+import {
+	parsePullRequestUrl,
+	verifyOpenPullRequest,
+} from "../_lib/github-pr.mts";
+import {
+	markPullRequestReady,
+	verifyPullRequestMatchesOrigin,
+} from "../_lib/pr.mts";
 
-export async function run({ pr, dryRun = false } = {}) {
+export async function run({
+	pr,
+	dryRun = false,
+	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
+	env = process.env,
+}: {
+	pr?: string;
+	dryRun?: boolean;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+} = {}) {
+	// --pr の URL 形式と、現在の作業リポジトリの origin との一致を検証する。
+	const parsed = parsePullRequestUrl(pr);
+	await verifyPullRequestMatchesOrigin(parsed, { cwd, env });
 	// 対象のオープンな Pull Request と現在の Draft 状態を確認する。
 	const target = await verifyOpenPullRequest(pr);
 	// Draft PR を本番 PR へ切り替える（既に Ready ならべき等に成功を返す）。

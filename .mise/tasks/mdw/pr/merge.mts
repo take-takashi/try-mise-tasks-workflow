@@ -5,22 +5,34 @@
 //USAGE flag "--dry-run" help="マージを実行せず計画だけを表示する"
 
 import { cli, isMainModule } from "../_lib/cli.mts";
-import { verifyOpenPullRequest } from "../_lib/github-pr.mts";
-import { mergePullRequest, resolveMergeMethod } from "../_lib/pr.mts";
+import {
+	parsePullRequestUrl,
+	verifyOpenPullRequest,
+} from "../_lib/github-pr.mts";
+import {
+	mergePullRequest,
+	resolveMergeMethod,
+	verifyPullRequestMatchesOrigin,
+} from "../_lib/pr.mts";
 
 export async function run({
 	pr,
 	method,
 	dryRun = false,
+	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
 	env = process.env,
 }: {
 	pr?: string;
 	method?: string;
 	dryRun?: boolean;
+	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 } = {}) {
 	// --method または MDW_PR_MERGE_METHOD からマージ方式を解決・検証する。
 	const resolvedMethod = resolveMergeMethod(method, env);
+	// --pr の URL 形式と、現在の作業リポジトリの origin との一致を検証する。
+	const parsed = parsePullRequestUrl(pr);
+	await verifyPullRequestMatchesOrigin(parsed, { cwd, env });
 	// 対象のオープンな Pull Request とヘッドコミット SHA を確認する。
 	const target = await verifyOpenPullRequest(pr);
 	// GitHub REST API でマージを実行する（ローカルブランチや worktree は変更しない）。

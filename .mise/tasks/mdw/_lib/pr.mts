@@ -55,6 +55,49 @@ async function runGit(
 	return result;
 }
 
+async function readOriginGithubRepo(root: string, env: NodeJS.ProcessEnv) {
+	const remoteUrl = (
+		await runGit(["config", "--get", "remote.origin.url"], {
+			cwd: root,
+			env,
+		})
+	).stdout
+		.toString("utf8")
+		.trim();
+	const repo = parseGithubRepoFromRemote(remoteUrl);
+	if (!repo) {
+		throw new Error(
+			"origin リモートから GitHub リポジトリ（owner/repo）を特定できません。",
+		);
+	}
+	return repo;
+}
+
+export async function verifyPullRequestMatchesOrigin(
+	target: { owner: string; repo: string },
+	{
+		cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
+		env = process.env,
+	}: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+) {
+	const root = (
+		await runGit(["rev-parse", "--show-toplevel"], { cwd, env })
+	).stdout
+		.toString("utf8")
+		.trim();
+	const realRoot = fs.realpathSync(root);
+	const originRepo = await readOriginGithubRepo(realRoot, env);
+	if (
+		originRepo.owner.toLowerCase() !== target.owner.toLowerCase() ||
+		originRepo.repo.toLowerCase() !== target.repo.toLowerCase()
+	) {
+		throw new Error(
+			`指定された Pull Request（${target.owner}/${target.repo}）が現在の作業リポジトリ（${originRepo.owner}/${originRepo.repo}）と一致しません。`,
+		);
+	}
+	return originRepo;
+}
+
 export async function resolvePrCreateContext({
 	base = "main",
 	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
@@ -108,20 +151,7 @@ export async function resolvePrCreateContext({
 		);
 	}
 
-	const remoteUrl = (
-		await runGit(["config", "--get", "remote.origin.url"], {
-			cwd: realRoot,
-			env,
-		})
-	).stdout
-		.toString("utf8")
-		.trim();
-	const repo = parseGithubRepoFromRemote(remoteUrl);
-	if (!repo) {
-		throw new Error(
-			"origin リモートから GitHub リポジトリ（owner/repo）を特定できません。",
-		);
-	}
+	const repo = await readOriginGithubRepo(realRoot, env);
 
 	return {
 		root: realRoot,
@@ -183,7 +213,7 @@ export function resolvePrContent({
 	}
 
 	let issueNumber: number | null = null;
-	if (issue !== undefined && issue !== null && String(issue).trim() !== "") {
+	if (issue !== undefined && issue !== null) {
 		const text = String(issue).trim();
 		if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) {
 			throw new Error("--issue には正の整数を指定してください。");
@@ -310,7 +340,7 @@ export async function markPullRequestReady(
 		pullRequestId: target.nodeId,
 	});
 	const updated = data?.markPullRequestReadyForReview?.pullRequest;
-	if (!updated || updated.isDraft === true) {
+	if (updated?.isDraft !== false) {
 		throw new Error(
 			"Pull Request の本番化（Ready for review）に失敗しました。",
 		);

@@ -120,10 +120,21 @@ if (endpoint === "graphql") {
   const payload = JSON.parse(stdin);
   const prId = payload.variables?.pullRequestId;
   const pr = state.prs.find((item) => item.node_id === prId);
-  if (!pr) {
+  if (state.failMode === "graphql_error" || !pr) {
     save();
     console.log(JSON.stringify({ errors: [{ type: "NOT_FOUND", message: "PR not found" }] }));
     process.exit(1);
+  }
+  if (state.failMode === "graphql_null_draft") {
+    save();
+    console.log(JSON.stringify({
+      data: {
+        markPullRequestReadyForReview: {
+          pullRequest: { id: pr.node_id, isDraft: null, url: pr.html_url }
+        }
+      }
+    }));
+    process.exit(0);
   }
   pr.draft = false;
   save();
@@ -169,7 +180,7 @@ if (endpoint === "repos/example/demo/pulls" && method === "POST") {
   process.exit(0);
 }
 
-const prMatch = /^repos\\/example\\/demo\\/pulls\\/(\\d+)$/.exec(endpoint);
+const prMatch = /^repos\\/example\\/demo\\/pulls\\/(\\d+)$/i.exec(endpoint);
 if (prMatch && method === "GET") {
   const num = Number(prMatch[1]);
   const pr = state.prs.find((item) => item.number === num);
@@ -182,11 +193,16 @@ if (prMatch && method === "GET") {
   process.exit(0);
 }
 
-const mergeMatch = /^repos\\/example\\/demo\\/pulls\\/(\\d+)\\/merge$/.exec(endpoint);
+const mergeMatch = /^repos\\/example\\/demo\\/pulls\\/(\\d+)\\/merge$/i.exec(endpoint);
 if (mergeMatch && method === "PUT") {
   const num = Number(mergeMatch[1]);
   const pr = state.prs.find((item) => item.number === num);
   const body = JSON.parse(stdin);
+  if (state.failMode === "merge_false") {
+    save();
+    console.log(JSON.stringify({ merged: false, message: "Merge conflict" }));
+    process.exit(0);
+  }
   if (!pr || pr.state !== "open") {
     save();
     console.log(JSON.stringify({ status: 405, message: "Pull Request is not mergeable" }));
@@ -256,6 +272,20 @@ test("resolveMergeMethod と resolvePrContent の境界値・異常入力を単�
 		/改行や制御文字/,
 	);
 	assert.throws(
+		() => resolvePrContent({ title: "a".repeat(257), root: temp }),
+		/256 文字以内/,
+	);
+	assert.throws(
+		() => resolvePrContent({ title: "ok", body: "bad\u0007text", root: temp }),
+		/制御文字/,
+	);
+	for (const badIssue of ["", "   ", "0", 0, "abc", "-1"]) {
+		assert.throws(
+			() => resolvePrContent({ title: "ok", issue: badIssue, root: temp }),
+			/--issue には正の整数/,
+		);
+	}
+	assert.throws(
 		() =>
 			resolvePrContent({
 				title: "ok",
@@ -265,6 +295,52 @@ test("resolveMergeMethod と resolvePrContent の境界値・異常入力を単�
 			}),
 		/同時に指定できません/,
 	);
+});
+
+test("既定の mdw:pr:create（--draft なし）で通常 PR を作成し、大文字小文字が異なる owner/repo の URL でも ready / merge できる", (t) => {
+	const { root, stateFile, env } = setupFixture(t);
+	const created = JSON.parse(
+		assertOk(
+			[
+				"mise",
+				"run",
+				"mdw:pr:create",
+				"--title",
+				"feat(mdw): 通常 PR テスト",
+				"--body",
+				"通常 PR の本文です。",
+			],
+			root,
+			env,
+		),
+	);
+	assert.equal(created.already_exists, false);
+	assert.equal(created.draft, false);
+
+	const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+	const postCall = state.calls.find(
+		(c: { method: string; endpoint: string }) =>
+			c.method === "POST" && c.endpoint === "repos/example/demo/pulls",
+	);
+	assert.equal(postCall?.body?.draft, false);
+
+	// owner/repo の大文字小文字が異なっても同一リポジトリとして受け入れる。
+	const upperUrl = "https://github.com/EXAMPLE/DEMO/pull/10";
+	const ready = JSON.parse(
+		assertOk(["mise", "run", "mdw:pr:ready", "--pr", upperUrl], root, env),
+	);
+	assert.equal(ready.ready, true);
+	assert.equal(ready.already_ready, true);
+
+	const merged = JSON.parse(
+		assertOk(
+			["mise", "run", "mdw:pr:merge", "--pr", upperUrl, "--method", "rebase"],
+			root,
+			env,
+		),
+	);
+	assert.equal(merged.merged, true);
+	assert.equal(merged.method, "rebase");
 });
 
 test("mise から mdw:pr:create (--draft) → mdw:pr:ready → mdw:pr:merge の一連フローとべき等性・--dry-run を検証する", (t) => {
@@ -419,7 +495,15 @@ test("mise から mdw:pr:create (--draft) → mdw:pr:ready → mdw:pr:merge の�
 	const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 	assert.equal(state.prs[0].merge_method, "squash");
 
-	// クローズ済み PR へのマージは拒否される。
+	// クローズ済み PR へのマージと ready は拒否される。
+	const closedReady = runCmd(
+		["mise", "run", "mdw:pr:ready", "--pr", created.url],
+		root,
+		env,
+	);
+	assert.equal(closedReady.status, 1);
+	assert.match(closedReady.stderr, /オープンな Pull Request を確認できません/);
+
 	const closedMerge = runCmd(
 		["mise", "run", "mdw:pr:merge", "--pr", created.url],
 		root,
@@ -429,7 +513,7 @@ test("mise から mdw:pr:create (--draft) → mdw:pr:ready → mdw:pr:merge の�
 	assert.match(closedMerge.stderr, /オープンな Pull Request を確認できません/);
 });
 
-test("異常系（main ブランチ・未コミット変更・外部 --body-file・認証エラー・不正 URL）を拒否する", (t) => {
+test("異常系（main・detached HEAD・未コミット・不正引数・別リポジトリ PR・API 異常応答）を拒否する", (t) => {
 	const { root: mainRoot, env: mainEnv } = setupFixture(t, { branch: "main" });
 	const onMain = runCmd(
 		["mise", "run", "mdw:pr:create", "--title", "feat: on main"],
@@ -440,6 +524,51 @@ test("異常系（main ブランチ・未コミット変更・外部 --body-file
 	assert.match(onMain.stderr, /main ブランチからは/);
 
 	const { temp, root, stateFile, env } = setupFixture(t);
+
+	// --base に空文字・不正値・作業ブランチと同名を渡した場合は拒否する。
+	for (const [baseArgs, pattern] of [
+		[["--base", ""], /有効なベースブランチ名/],
+		[["--base=-bad"], /有効なベースブランチ名/],
+		[
+			["--base", "feat/pr-demo"],
+			/ブランチからは Pull Request を作成できません/,
+		],
+	] as const) {
+		const res = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:pr:create",
+				"--title",
+				"feat: bad base",
+				...baseArgs,
+			],
+			root,
+			env,
+		);
+		assert.equal(res.status, 1);
+		assert.match(res.stderr, pattern);
+	}
+
+	// --issue に空文字や 0 を渡した場合は拒否する。
+	for (const badIssue of ["", "0"]) {
+		const res = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:pr:create",
+				"--title",
+				"feat: bad issue",
+				"--issue",
+				badIssue,
+			],
+			root,
+			env,
+		);
+		assert.equal(res.status, 1);
+		assert.match(res.stderr, /--issue には正の整数/);
+	}
+
 	// 外部ファイル指定の --body-file を拒否する。
 	const outside = path.join(temp, "secret.txt");
 	fs.writeFileSync(outside, "top secret\n");
@@ -470,6 +599,58 @@ test("異常系（main ブランチ・未コミット変更・外部 --body-file
 	assert.match(dirty.stderr, /未コミットの変更/);
 	fs.rmSync(path.join(root, "dirty.txt"));
 
+	// 別リポジトリの PR URL は GitHub API 呼び出し前に拒否する。
+	const callsBeforeCrossRepo = JSON.parse(fs.readFileSync(stateFile, "utf8"))
+		.calls.length;
+	const otherRepoReady = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:pr:ready",
+			"--pr",
+			"https://github.com/other/repo/pull/1",
+		],
+		root,
+		env,
+	);
+	assert.equal(otherRepoReady.status, 1);
+	assert.match(otherRepoReady.stderr, /現在の作業リポジトリ.*一致しません/);
+
+	const otherRepoMerge = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:pr:merge",
+			"--pr",
+			"https://github.com/other/repo/pull/1",
+			"--method",
+			"squash",
+		],
+		root,
+		env,
+	);
+	assert.equal(otherRepoMerge.status, 1);
+	assert.match(otherRepoMerge.stderr, /現在の作業リポジトリ.*一致しません/);
+	assert.equal(
+		JSON.parse(fs.readFileSync(stateFile, "utf8")).calls.length,
+		callsBeforeCrossRepo,
+	);
+
+	// マージ方式未指定（--method も MDW_PR_MERGE_METHOD もなし）は拒否する。
+	const missingMethod = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:pr:merge",
+			"--pr",
+			"https://github.com/example/demo/pull/10",
+		],
+		root,
+		env,
+	);
+	assert.equal(missingMethod.status, 1);
+	assert.match(missingMethod.stderr, /MDW_PR_MERGE_METHOD/);
+
 	// 不正な --pr URL を拒否する。
 	const badUrl = runCmd(
 		[
@@ -487,10 +668,60 @@ test("異常系（main ブランチ・未コミット変更・外部 --body-file
 	assert.equal(badUrl.status, 1);
 	assert.match(badUrl.stderr, /GitHub の Pull Request の URL/);
 
+	// Draft PR を 1 件作って、GraphQL エラー・isDraft: null・merged: false を検証する。
+	const draftPr = JSON.parse(
+		assertOk(
+			[
+				"mise",
+				"run",
+				"mdw:pr:create",
+				"--draft",
+				"--title",
+				"feat: api failure cases",
+			],
+			root,
+			env,
+		),
+	);
+
+	const setFailMode = (mode: string | null) => {
+		const s = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		s.failMode = mode;
+		fs.writeFileSync(stateFile, JSON.stringify(s));
+	};
+
+	setFailMode("graphql_error");
+	const gqlErr = runCmd(
+		["mise", "run", "mdw:pr:ready", "--pr", draftPr.url],
+		root,
+		env,
+	);
+	assert.equal(gqlErr.status, 1);
+	assert.match(gqlErr.stderr, /PR not found/);
+
+	setFailMode("graphql_null_draft");
+	const gqlNull = runCmd(
+		["mise", "run", "mdw:pr:ready", "--pr", draftPr.url],
+		root,
+		env,
+	);
+	assert.equal(gqlNull.status, 1);
+	assert.match(gqlNull.stderr, /本番化（Ready for review）に失敗/);
+
+	setFailMode(null);
+	assertOk(["mise", "run", "mdw:pr:ready", "--pr", draftPr.url], root, env);
+
+	setFailMode("merge_false");
+	const mergeFalse = runCmd(
+		["mise", "run", "mdw:pr:merge", "--pr", draftPr.url, "--method", "squash"],
+		root,
+		env,
+	);
+	assert.equal(mergeFalse.status, 1);
+	assert.match(mergeFalse.stderr, /Merge conflict/);
+
 	// gh の認証エラーが分かりやすく伝わる。
-	const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-	state.failMode = "auth";
-	fs.writeFileSync(stateFile, JSON.stringify(state));
+	setFailMode("auth");
 	const authErr = runCmd(
 		["mise", "run", "mdw:pr:create", "--title", "feat: auth fail"],
 		root,
@@ -498,4 +729,42 @@ test("異常系（main ブランチ・未コミット変更・外部 --body-file
 	);
 	assert.equal(authErr.status, 1);
 	assert.match(authErr.stderr, /Bad credentials/);
+
+	// detached HEAD と非 GitHub リモート URL を拒否する。
+	setFailMode(null);
+	assertOk(["git", "checkout", "--detach", "HEAD"], root);
+	const detached = runCmd(
+		["mise", "run", "mdw:pr:create", "--title", "feat: detached"],
+		root,
+		env,
+	);
+	assert.equal(detached.status, 1);
+	assert.match(detached.stderr, /detached HEAD/);
+
+	assertOk(["git", "switch", "-q", "feat/pr-demo"], root);
+	assertOk(
+		[
+			"git",
+			"remote",
+			"set-url",
+			"origin",
+			"https://gitlab.com/example/demo.git",
+		],
+		root,
+	);
+	const nonGithubCreate = runCmd(
+		["mise", "run", "mdw:pr:create", "--title", "feat: gitlab"],
+		root,
+		env,
+	);
+	assert.equal(nonGithubCreate.status, 1);
+	assert.match(nonGithubCreate.stderr, /GitHub リポジトリ.*特定できません/);
+
+	const nonGithubReady = runCmd(
+		["mise", "run", "mdw:pr:ready", "--pr", draftPr.url],
+		root,
+		env,
+	);
+	assert.equal(nonGithubReady.status, 1);
+	assert.match(nonGithubReady.stderr, /GitHub リポジトリ.*特定できません/);
 });

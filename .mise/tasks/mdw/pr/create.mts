@@ -101,7 +101,7 @@ if (isMainModule(import.meta)) {
 				title: process.env.usage_title,
 				body: process.env.usage_body,
 				bodyFile: process.env.usage_body_file,
-				base: process.env.usage_base || "main",
+				base: process.env.usage_base ?? "main",
 				issue: process.env.usage_issue,
 				draft: process.env.usage_draft === "true",
 				dryRun: process.env.usage_dry_run === "true",
