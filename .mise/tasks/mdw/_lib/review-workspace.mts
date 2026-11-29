@@ -29,6 +29,16 @@ export class ReviewWorkspace {
 		return readJson(path.join(this.output, name));
 	}
 
+	exists(name: string) {
+		return fs.existsSync(path.join(this.output, name));
+	}
+
+	readText(name: string) {
+		const file = path.join(this.output, name);
+		if (!fs.existsSync(file)) return "";
+		return fs.readFileSync(file, "utf8");
+	}
+
 	ensureOutput() {
 		ensureIgnoredDirectory(this.output, ".reviews");
 	}
@@ -37,6 +47,13 @@ export class ReviewWorkspace {
 		this.ensureOutput();
 		const file = path.join(this.output, name);
 		writeJson(file, data);
+		return file;
+	}
+
+	writeText(name: string, text: string) {
+		this.ensureOutput();
+		const file = path.join(this.output, name);
+		fs.writeFileSync(file, text, "utf8");
 		return file;
 	}
 

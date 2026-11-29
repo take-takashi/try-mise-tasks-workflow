@@ -87,7 +87,11 @@ mise run mdw:issue:new "agy プロバイダーを追加したい"
 
 ```sh
 mise run mdw:review --base origin/main --head HEAD
+mise run mdw:review --base origin/main --head HEAD --incremental
+mise run mdw:review --base origin/main --head HEAD --roles security,quality
 ```
+
+指摘修正後の再レビューでは、`--incremental`（前回レビュー済みコミットからの増分差分）や `--since <ref>`、`--roles <csv>` を指定して高速・省トークンで再確認できます（共有差分の上限は環境変数 `MDW_REVIEW_DIFF_MAX_BYTES`、既定 `65536` バイト）。
 
 未コミットの変更はこのタスクの対象に含まれません。依頼された変更が未コミットなら、それをレビュー済みとして扱わないでください。コミット、プッシュ、PR の作成やマージは、ユーザーの依頼に含まれる範囲で進めてください。
 

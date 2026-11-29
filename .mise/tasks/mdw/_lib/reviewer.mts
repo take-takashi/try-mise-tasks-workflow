@@ -12,7 +12,11 @@ export async function review(
 	const started = performance.now();
 	const settings = agent.config(role);
 	const { provider, model, effort, billing } = settings;
-	const prompt = buildReviewPrompt(role, manifest);
+	const sharedDiff =
+		typeof workspace.readText === "function"
+			? workspace.readText("diff.txt")
+			: "";
+	const prompt = buildReviewPrompt(role, manifest, { sharedDiff });
 	const { data, permissionDenials } = await agent.runStructured(
 		settings,
 		prompt,

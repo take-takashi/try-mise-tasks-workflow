@@ -34,9 +34,12 @@ mise tasks ls --json
 mise run mdw:review --help
 mise run mdw:review
 mise run mdw:review --base origin/main --head HEAD
+mise run mdw:review --base origin/main --head HEAD --incremental
+mise run mdw:review --base origin/main --head HEAD --roles security,quality
+mise run mdw:review --since <前回コミットSHA> --head HEAD
 ```
 
-`mdw:review`は、対象コミットの固定、設定と認証の確認、セキュリティ（OWASP ベース）・アーキテクチャ・運用・品質（テスト妥当性を含む）の 3 並列レビュー、結果の集約を行い、`.reviews/merged.json`を作成します。`mdw:review:prepare`、`mdw:review:security`、`mdw:review:architecture`、`mdw:review:quality`も同じ`--base`と`--head`を受け付けます。個別のレビューでは対象の準備と該当観点の認証の確認を行ってから、その観点だけを実行します。レビュープロンプトは `.mise/tasks/mdw/prompts/review/`（共通の `base.md` と観点別の `security.md` / `architecture.md` / `quality.md`）に外出ししており、プレフィックスキャッシュを活かすため「共通ルール（静的）→ 観点別ルール（静的）→ 対象コミットと変更ファイル一覧（動的）」の順で組み立てます。Node.jsは差分の本文を読み込まず、各CLIには同じコミットIDとファイル一覧を渡し、差分と周辺コードの確認を依頼します。同じ作業ディレクトリーで複数のレビューを同時に実行しないでください。
+`mdw:review`は、対象コミットの固定、設定と認証の確認、セキュリティ（OWASP ベース）・アーキテクチャ・運用・品質（テスト妥当性を含む）の並列レビュー、結果の集約を行い、`.reviews/merged.json`を作成します。`--roles <csv>` で実行する観点を絞り込め、2 回目以降の再レビューでは `--incremental`（前回の `.reviews/merged.json` の `head_commit` からの増分差分）や `--since <ref>` で増分差分だけをレビューできます（`rebase` 等で起点コミットが `HEAD` の祖先でない場合は明示的にエラーを返します）。また、`prepare` 時に unified diff（上限は環境変数 `MDW_REVIEW_DIFF_MAX_BYTES`、既定 `65536` バイト、`0` で無効）を `.reviews/diff.txt` へ事前保存して全観点へ共有し、不要な `git diff` 往復を減らします。`mdw:review:prepare`、`mdw:review:security`、`mdw:review:architecture`、`mdw:review:quality`も同じ`--base`と`--head`を受け付けます。個別のレビューでは対象の準備と該当観点の認証の確認を行ってから、その観点だけを実行します。レビュープロンプトは `.mise/tasks/mdw/prompts/review/`（共通の `base.md` と観点別の `security.md` / `architecture.md` / `quality.md`）に外出ししており、プレフィックスキャッシュを活かすため「共通ルール（静的）→ 観点別ルール（静的）→ 対象コミット・変更ファイル一覧・共有差分（動的）」の順で組み立てます。同じ作業ディレクトリーで複数のレビューを同時に実行しないでください。
 
 旧`awf:*`タスクは`mdw:*`へ統合しました。たとえば、`awf:review`は`mdw:review`に、`awf:check`は`mdw:check`に変更してください。
 
