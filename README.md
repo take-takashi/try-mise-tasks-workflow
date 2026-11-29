@@ -210,6 +210,18 @@ mise run lint
 mise run format
 ```
 
+## コミット
+
+`mdw:commit` は、明示的に指定したファイルパス（省略時は既にステージ済みの変更のみ）を対象に、日本語の Conventional Commits 形式を検証してコミットするタスクです。既定で `--all` を行わないため、ローカルの一時ファイルを誤って巻き込む事故を防ぎます。`main` ブランチ上や detached HEAD、`.env*`・`.mdw/models.local.env`・`.reviews/`・`.worktree/` へのコミットは拒否します。
+
+```sh
+mise run mdw:commit --message "feat(mdw): 新機能を追加する" path/to/file1 path/to/file2
+mise run mdw:commit --dry-run --message "fix(mdw): 不具合を修正する" path/to/file1
+mise run mdw:commit path/to/file1
+```
+
+`--message` と `--message-file` を両方省略すると、共通の `AgentClient`（設定は `MDW_COMMIT_*` → `MDW_DEFAULT_*`）が差分から Conventional Commits 形式の日本語メッセージを生成します。結果は `commit_sha`・`branch`・`message`・`paths` を含む JSON で出力します。
+
 ## 作業用 worktree
 
 リポジトリの変更は、作業ごとに `.worktree/` 内の worktree で進めます。作業中の AI はブランチ名を決め、次のタスクを呼び出します。

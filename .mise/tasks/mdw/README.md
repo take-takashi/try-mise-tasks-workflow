@@ -23,6 +23,7 @@
 | 「MDW の初期設定と環境診断をして」                         | `mise run mdw:init [--dry-run] [--force]` を実行し、`.mise/conf.d/mdw.toml`・`.mdw/.gitignore`・`.mdw/models.env` の配置と環境診断を行う。                                  |
 | 「CLI の設定と認証を確認して」                             | `mise run mdw:check` を使う。これはレビュー用の設定と認証の確認で、モデルの利用可否までは保証しない。                                                                       |
 | 「作業用 worktree を作って」                               | 作業に合う Conventional Branch 名を決め、`mise run mdw:worktree:new --branch <branch>` を実行する。                                                                         |
+| 「変更をコミットして」                                     | コミット対象ファイルを明示して `mise run mdw:commit --message "feat(scope): ..." <files...>` を実行する（未指定時は既にステージ済みの変更のみ対象）。                       |
 | 「マージ済みの worktree を整理して」                       | 対象の外から `mise run mdw:worktree:cleanup <path>` を実行する。                                                                                                            |
 
 利用できるタスクは `mise tasks ls --json` で確認できます。引数が不明な場合は、対象タスクの `--help` を読んでください。タスクはコピー元の絶対パスではなく、対象プロジェクトの mise から実行してください。
