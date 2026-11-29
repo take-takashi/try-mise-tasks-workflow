@@ -134,3 +134,13 @@ intent への記録を依頼されたら、mise run mdw:intent の出力に従�
 ```
 
 `AGENTS.md` を生成している場合は、この参照を生成元に追加してください。MDW のタスクは `AGENTS.md` を書き換えません。
+
+## 仕様書（`docs/specs/`）と `testent` 検証
+
+`.mise/tasks/docs/` を併用しているプロジェクトでは、機能ツリー型の仕様書（`docs/specs/`）と `testent` ID（`[TE-...]`）のテストコード紐づけを次のタスクで管理できます。
+
+```sh
+mise run docs:new spec "8方向移動と角抜け" --path core/movement --tags core,movement
+mise run docs:search --type spec --path core/
+mise run docs:validate
+```

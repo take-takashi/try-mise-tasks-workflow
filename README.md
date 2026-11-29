@@ -191,23 +191,25 @@ Codexには読み取り専用のサンドボックスを指定し、Claudeには
 
 macOS 上で Codex の ChatGPT 認証によるレビュー実接続、および `agy` の `models` 取得と構造化出力・並列レビューの実接続を確認しました。Node.js 版の自動テストでは、代替 CLI を用いて Codex・Claude・`agy` による 3 観点（`security` / `architecture` / `quality`）の mise 起点並列集約テスト（`tests/review.test.mts`）、および各プロバイダーのクライアント設定・並列呼び出し・対話引数・ブランチ名生成テスト（`tests/agent-client.test.mts`、`tests/review-context.test.mts`、`tests/interview.test.mts`、`tests/issue.test.mts`、`tests/worktree.test.mts`）を検証しています。`agy` を使った対話品質、Claude の実接続、Windows と Linux での動作、Claude API の課金先は未検証です。
 
-## Docs: ADRの作成と検索
+## Docs: ADR・機能仕様書（spec）の作成と検索・testent 検証
 
-Docsは、ADRの作成、検索、規約の検証を行うPoCです。miseとNode.js 24を用意して、次のように実行します。
+Docsは、ADR（`docs/decisions/`）と機能ツリー型の仕様書（`docs/specs/`）の作成、検索、規約および `testent` ID 紐づけの検証を行うタスク群です。miseとNode.js（v22.18.0 以降または v24.2.0 以降）を用意して、次のように実行します。
 
 ```text
 mise tasks ls --json
 mise run docs:new --help
 mise run docs:new adr "採用するデータベース"
+mise run docs:new spec "8方向移動と角抜け" --path core/movement --tags core,movement
 mise run docs:search "データベース"
+mise run docs:search --type spec --tag core --path core/
 mise run docs:validate
 ```
 
-作成と検索は、ID、タイトル、種別、プロジェクトルートからの相対パスをJSONで返します。検索はUnicode 16.0のケースフォールディングを使い、大文字と小文字を区別せず、メタデータと本文から文字列を探します。該当しない場合は空の配列を返します。検索結果の`path`から通常のファイル読み取りで本文を参照できます。コマンドの結果は標準出力へ、miseの実行状況は標準エラー出力へ出ます。引数が不足している場合などは、miseがエラーを表示します。
+作成と検索は、ID、タイトル、種別、プロジェクトルートからの相対パスをJSONで返します。検索はクエリを省略すると絞り込み条件に一致する文書の一覧を返し、Unicode 16.0のケースフォールディングを使って大文字と小文字を区別せずメタデータと本文から探します。
 
-文書は`docs/decisions/`に保存されます。先頭の`---`の間に、`id`、`title`、`type`を含む**一行のJSON**を記載します。一般的なYAMLのFrontmatterには対応していません。IDは`ADR-0001`の形式で、ファイル名は`0001.md`または`0001-説明.md`の形式です。ファイル名とIDの番号は一致させます。本文中の`[[ADR-0001]]`はADRのIDへの参照として扱います。
+ADR は `docs/decisions/` に `0001.md` 形式で保存され、仕様書（`type: "spec"`）は `docs/specs/` 配下の任意のフォルダ階層（例：`docs/specs/core/movement/spec.md`）に保存されます。いずれも先頭の `---` の間に**一行の JSON**を記載します（`spec` は必須項目 `id`（`SPEC-...`）・`type`（`"spec"`）・`title` に加え、任意の `tags`・`status` を持てます）。本文中の `[[ADR-0001]]` や `[[SPEC-...]]` は文書間の相互参照として検証します。
 
-`docs:validate`は、メタデータ、ファイル名、重複IDと`[[ADR-...]]`形式の参照先を検証します。結果をJSONで返し、違反があれば終了コードを1にします。Markdownの通常のリンク、内容の正しさ、AIが文書を実際に読んだかどうかは検証しません。現時点ではCIへの組み込みは行っていません。
+`docs:validate` は、メタデータ、ファイル名、重複 ID、`[[...]]` 相互参照切れに加え、仕様書内の `[TE-...]`（`testent` ID）の重複、テストコードへの紐づけ漏れ（`(対象外)` / `(保留)` / `(skip)` / `(pending)` 付きの行を除く）、およびテストコード内の孤児 `[TE-...]` を検証します。テスト探索先は既定で `tests/`・`test/`・`__tests__/`・`e2e/`・`spec/` 配下とし、環境変数 `MDW_TEST_GLOBS`（カンマ区切り、例：`tests/**/*.test.ts,e2e/**/*.spec.ts`）でプロジェクトごとに調整できます。`node_modules/`・`.git/`・`.worktree/`・`.reviews/` などの除外ディレクトリやシンボリックリンクは走査しません。
 
 別のプロジェクトでは`.mise/tasks/docs/`をコピーし、miseとNode.js 24を利用できるようにしてください。macOS / Linuxでは、公開するタスクの実行権限を保持してください。コピー先の`docs/decisions/`も上記の形式に従う必要があります。Windowsでの動作は未検証です。
 
