@@ -305,10 +305,11 @@ test("実行権限不足のクォート・シンボリックリンク除外・mi
 		assert.ok(chmodStep.includes("'.mise/tasks/mdw/odd'\\''name task.mts'"));
 	}
 
-	// Windows 環境の Path / PATHEXT 探索を検証する。
+	// Windows 環境の Path / PATHEXT 探索を検証する（同ディレクトリの拡張子なし POSIX シムより .cmd を優先する）。
 	const winBin = path.join(temp, "win-bin");
 	fs.mkdirSync(winBin);
 	fs.writeFileSync(path.join(winBin, "git.EXE"), "");
+	fs.writeFileSync(path.join(winBin, "codex"), "#!/bin/sh\n");
 	fs.writeFileSync(path.join(winBin, "codex.cmd"), "");
 	const foundGit = findExecutableOnPath(
 		"git",

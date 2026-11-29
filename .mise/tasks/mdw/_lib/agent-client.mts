@@ -37,16 +37,22 @@ export function findExecutableOnPath(
 	const delimiter = platform === "win32" ? ";" : path.delimiter;
 	const rawPath =
 		platform === "win32" ? (env.PATH ?? env.Path ?? "") : (env.PATH ?? "");
+	const rawPathext =
+		platform === "win32"
+			? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+					.split(";")
+					.map((ext) => ext.trim())
+					.filter(Boolean)
+			: [];
+	const hasWindowsExt =
+		platform === "win32" &&
+		rawPathext.some((ext) => name.toLowerCase().endsWith(ext.toLowerCase()));
 	const extensions =
 		platform === "win32"
 			? [
 					...new Set([
-						"",
-						...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
-							.split(";")
-							.map((ext) => ext.trim())
-							.filter(Boolean)
-							.flatMap((ext) => [ext, ext.toLowerCase()]),
+						...(hasWindowsExt ? [""] : []),
+						...rawPathext.flatMap((ext) => [ext, ext.toLowerCase()]),
 					]),
 				]
 			: [""];
