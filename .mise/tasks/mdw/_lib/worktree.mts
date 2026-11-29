@@ -9,14 +9,27 @@ const branchPattern =
 export const origin = () =>
 	path.resolve(process.env.MISE_ORIGINAL_CWD || process.cwd());
 
-function command(args, { cwd = origin(), input, allowFailure = false } = {}) {
+function command(
+	args,
+	{
+		cwd = origin(),
+		input,
+		allowFailure = false,
+		env = process.env,
+	}: {
+		cwd?: string;
+		input?: string;
+		allowFailure?: boolean;
+		env?: NodeJS.ProcessEnv;
+	} = {},
+) {
 	const result = spawnSync(args[0], args.slice(1), {
 		cwd,
 		input,
 		encoding: "utf8",
 		maxBuffer: 16 * 1024 * 1024,
 		timeout: 30000,
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
 	});
 	if (result.error || (result.status !== 0 && !allowFailure))
 		throw new Error(
@@ -27,9 +40,13 @@ function command(args, { cwd = origin(), input, allowFailure = false } = {}) {
 function git(args, opts = {}) {
 	return command(["git", ...args], opts).stdout.trim();
 }
-function worktrees(cwd) {
+function worktrees(
+	cwd,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const output = command(["git", "worktree", "list", "--porcelain", "-z"], {
 		cwd,
+		env,
 	}).stdout;
 	return output
 		.split("\0\0")
@@ -44,15 +61,28 @@ function worktrees(cwd) {
 			return values;
 		});
 }
-export function repository(cwd = origin()) {
-	const items = worktrees(cwd);
+export function repository(
+	cwd = origin(),
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const items = worktrees(cwd, { env });
 	if (!items.length) throw new Error("Git worktree が見つかりません。");
 	const root = fs.realpathSync(items[0].worktree);
 	return { root, items };
 }
-export function updateMain(root, items) {
-	const remote = git(["config", "--get", "branch.main.remote"], { cwd: root });
-	const merge = git(["config", "--get", "branch.main.merge"], { cwd: root });
+export function updateMain(
+	root,
+	items,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const remote = git(["config", "--get", "branch.main.remote"], {
+		cwd: root,
+		env,
+	});
+	const merge = git(["config", "--get", "branch.main.merge"], {
+		cwd: root,
+		env,
+	});
 	if (!remote || remote === "." || merge !== "refs/heads/main")
 		throw new Error("main のリモート追跡先を設定してください。");
 	command(
@@ -63,20 +93,22 @@ export function updateMain(root, items) {
 			remote,
 			"+refs/heads/main:refs/remotes/" + remote + "/main",
 		],
-		{ cwd: root },
+		{ cwd: root, env },
 	);
 	const local = git(["rev-parse", "--verify", "refs/heads/main^{commit}"], {
 		cwd: root,
+		env,
 	});
 	const upstream = git(
 		["rev-parse", "--verify", `refs/remotes/${remote}/main^{commit}`],
-		{ cwd: root },
+		{ cwd: root, env },
 	);
 	if (
 		local === upstream ||
 		command(["git", "merge-base", "--is-ancestor", upstream, local], {
 			cwd: root,
 			allowFailure: true,
+			env,
 		}).status === 0
 	)
 		return { base: local, remote };
@@ -84,6 +116,7 @@ export function updateMain(root, items) {
 		command(["git", "merge-base", "--is-ancestor", local, upstream], {
 			cwd: root,
 			allowFailure: true,
+			env,
 		}).status !== 0
 	)
 		throw new Error("ローカルとリモートの main が分岐しています。");
@@ -92,15 +125,18 @@ export function updateMain(root, items) {
 		if (
 			git(["status", "--porcelain", "--untracked-files=normal"], {
 				cwd: checkout.worktree,
+				env,
 			})
 		)
 			throw new Error("main に未コミットの変更があるため更新できません。");
 		command(["git", "merge", "--ff-only", "--no-overwrite-ignore", upstream], {
 			cwd: checkout.worktree,
+			env,
 		});
 	} else
 		command(["git", "update-ref", "refs/heads/main", upstream, local], {
 			cwd: root,
+			env,
 		});
 	return { base: upstream, remote };
 }
@@ -187,7 +223,12 @@ export function addWorktree(root, { branch, target }, base) {
 	return { branch, path: target, base_commit: base };
 }
 
-function exactDiff(root, from, to) {
+function exactDiff(
+	root,
+	from,
+	to,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	return command(
 		[
 			"git",
@@ -201,12 +242,22 @@ function exactDiff(root, from, to) {
 			to,
 			"--",
 		],
-		{ cwd: root },
+		{ cwd: root, env },
 	).stdout;
 }
 
-function mergedByGithub(root, remote, branch, head, base) {
-	const url = git(["config", "--get", `remote.${remote}.url`], { cwd: root });
+function mergedByGithub(
+	root,
+	remote,
+	branch,
+	head,
+	base,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const url = git(["config", "--get", `remote.${remote}.url`], {
+		cwd: root,
+		env,
+	});
 	const match =
 		/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?$/.exec(
 			url,
@@ -230,7 +281,7 @@ function mergedByGithub(root, remote, branch, head, base) {
 			"--json",
 			"headRefOid,headRefName,baseRefName,mergedAt,mergeCommit",
 		],
-		{ cwd: root },
+		{ cwd: root, env },
 	);
 	const prs = JSON.parse(result.stdout);
 	for (const pr of prs) {
@@ -247,22 +298,25 @@ function mergedByGithub(root, remote, branch, head, base) {
 			command(["git", "merge-base", "--is-ancestor", merge, base], {
 				cwd: root,
 				allowFailure: true,
+				env,
 			}).status !== 0
 		)
 			continue;
 		const parent = command(["git", "rev-parse", "--verify", `${merge}^`], {
 			cwd: root,
 			allowFailure: true,
+			env,
 		});
 		if (parent.status !== 0) continue;
 		const parentHash = parent.stdout.trim();
 		const mergeBase = command(["git", "merge-base", parentHash, head], {
 			cwd: root,
 			allowFailure: true,
+			env,
 		});
 		if (mergeBase.status !== 0) continue;
-		const original = exactDiff(root, mergeBase.stdout.trim(), head);
-		if (original && original === exactDiff(root, parentHash, merge))
+		const original = exactDiff(root, mergeBase.stdout.trim(), head, { env });
+		if (original && original === exactDiff(root, parentHash, merge, { env }))
 			return true;
 	}
 	return false;
@@ -291,8 +345,11 @@ export function resolveCleanupTarget({ target, cwd, root, items }) {
 	return { branch, path: resolved };
 }
 
-function isWorktreeDirty(target) {
-	const status = inspectWorktreeStatus(target);
+function isWorktreeDirty(
+	target,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const status = inspectWorktreeStatus(target, { env });
 	return (
 		status.uncommitted.length > 0 ||
 		status.untracked.length > 0 ||
@@ -398,7 +455,10 @@ function matchesCleanIgnoredPattern(relativePath: string, pattern: string) {
 	);
 }
 
-export function inspectWorktreeStatus(target: string) {
+export function inspectWorktreeStatus(
+	target: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const stdout = command(
 		[
 			"git",
@@ -409,7 +469,7 @@ export function inspectWorktreeStatus(target: string) {
 			"--untracked-files=normal",
 			"--ignored=matching",
 		],
-		{ cwd: target },
+		{ cwd: target, env },
 	).stdout;
 	const uncommitted: string[] = [];
 	const untracked: string[] = [];
@@ -511,8 +571,9 @@ function assertSafeIgnoredEntry(worktreePath: string, relativePath: string) {
 export function getCleanHead(
 	target: string,
 	allowedIgnoredPatterns: string[] = [],
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ) {
-	const status = inspectWorktreeStatus(target);
+	const status = inspectWorktreeStatus(target, { env });
 	const cleanableIgnored: string[] = [];
 	const blockedIgnored: string[] = [];
 	for (const item of status.ignored) {
@@ -540,7 +601,7 @@ export function getCleanHead(
 			}),
 		);
 	}
-	const head = git(["rev-parse", "HEAD"], { cwd: target });
+	const head = git(["rev-parse", "HEAD"], { cwd: target, env });
 	return { head, cleanableIgnored };
 }
 
@@ -548,12 +609,15 @@ export function cleanAllowedIgnoredPaths(
 	target: string,
 	head: string,
 	allowedIgnoredPatterns: string[],
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ) {
 	if (!allowedIgnoredPatterns.length) return [];
-	if (git(["rev-parse", "HEAD"], { cwd: target }) !== head) {
+	if (git(["rev-parse", "HEAD"], { cwd: target, env }) !== head) {
 		throw new Error("対象が確認中に変更されました。");
 	}
-	const { cleanableIgnored } = getCleanHead(target, allowedIgnoredPatterns);
+	const { cleanableIgnored } = getCleanHead(target, allowedIgnoredPatterns, {
+		env,
+	});
 	const cleaned: string[] = [];
 	for (const item of cleanableIgnored) {
 		const safePath = assertSafeIgnoredEntry(target, item);
@@ -564,13 +628,20 @@ export function cleanAllowedIgnoredPaths(
 	return cleaned;
 }
 
-export function assertMerged(root, { branch }, head, { base, remote }) {
+export function assertMerged(
+	root,
+	{ branch },
+	head,
+	{ base, remote },
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
 	const ancestor =
 		command(["git", "merge-base", "--is-ancestor", head, base], {
 			cwd: root,
 			allowFailure: true,
+			env,
 		}).status === 0;
-	if (!ancestor && !mergedByGithub(root, remote, branch, head, base))
+	if (!ancestor && !mergedByGithub(root, remote, branch, head, base, { env }))
 		throw new Error("対象のコミットが main にマージ済みと確認できません。");
 }
 
@@ -579,16 +650,18 @@ export function removeWorktree(
 	{ branch, path: resolved },
 	head,
 	cleanedIgnored: string[] = [],
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ) {
 	if (
-		git(["rev-parse", "HEAD"], { cwd: resolved }) !== head ||
-		isWorktreeDirty(resolved)
+		git(["rev-parse", "HEAD"], { cwd: resolved, env }) !== head ||
+		isWorktreeDirty(resolved, { env })
 	)
 		throw new Error("対象が確認中に変更されました。");
-	command(["git", "worktree", "remove", "--", resolved], { cwd: root });
+	command(["git", "worktree", "remove", "--", resolved], { cwd: root, env });
 	try {
 		command(["git", "update-ref", "-d", `refs/heads/${branch}`, head], {
 			cwd: root,
+			env,
 		});
 	} catch (error) {
 		throw new Error(

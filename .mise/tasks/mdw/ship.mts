@@ -47,9 +47,11 @@ export async function run({
 		cleanReviews,
 		env,
 	});
-	const { root, items } = repository(cwd);
+	const { root, items } = repository(cwd, { env });
 	const worktree = resolveCleanupTarget({ target, cwd, root, items });
-	const { cleanableIgnored } = getCleanHead(worktree.path, allowedIgnored);
+	const { cleanableIgnored } = getCleanHead(worktree.path, allowedIgnored, {
+		env,
+	});
 
 	// 1. Draft PR であれば本番 PR（Ready for review）へ切り替える。
 	const ready = await runPrReady({ pr, dryRun, cwd, env });
