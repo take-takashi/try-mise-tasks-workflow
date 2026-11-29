@@ -5,10 +5,44 @@ import { runCommand, runInteractiveCommand } from "./command.mts";
 import { readJson } from "./json.mts";
 import { roles } from "./review-data.mts";
 
-function resolveSetting(workflow, role, field, fallback, env) {
+export const supportedTiers = ["low", "medium", "high"] as const;
+export type ModelTier = (typeof supportedTiers)[number];
+
+export function normalizeTier(tier: unknown): ModelTier | null {
+	if (tier === undefined || tier === null) return null;
+	if (typeof tier !== "string" || !tier.trim()) {
+		throw new Error(
+			"--tier には low / medium / high のいずれかを指定してください。",
+		);
+	}
+	const normalized = tier.trim().toLowerCase();
+	if (!(supportedTiers as readonly string[]).includes(normalized)) {
+		throw new Error(
+			`--tier が不正です（${tier}）。low / medium / high のいずれかを指定してください。`,
+		);
+	}
+	return normalized as ModelTier;
+}
+
+function resolveSetting(
+	workflow,
+	role,
+	field,
+	fallback,
+	env,
+	tier: ModelTier | null = null,
+) {
 	const scope = workflow.toUpperCase();
 	field = field.toUpperCase();
 	const keys = [];
+	if (tier) {
+		const tierKey = tier.toUpperCase();
+		if (role) {
+			keys.push(`MDW_TIER_${tierKey}_${scope}_${role.toUpperCase()}_${field}`);
+		}
+		keys.push(`MDW_TIER_${tierKey}_${scope}_${field}`);
+		keys.push(`MDW_TIER_${tierKey}_${field}`);
+	}
 	if (role) {
 		keys.push(`MDW_${scope}_${role.toUpperCase()}_${field}`);
 		if (workflow === "review")
@@ -23,8 +57,14 @@ function resolveSetting(workflow, role, field, fallback, env) {
 	return fallback;
 }
 
-export function resolveReviewSetting(role, field, fallback, env = process.env) {
-	return resolveSetting("review", role, field, fallback, env);
+export function resolveReviewSetting(
+	role,
+	field,
+	fallback,
+	env = process.env,
+	tier: ModelTier | null = null,
+) {
+	return resolveSetting("review", role, field, fallback, env, tier);
 }
 export const supportedProviders = ["codex", "claude", "agy"] as const;
 
@@ -222,9 +262,9 @@ function claudeWritableSettings(denyWritePaths = []) {
 	return JSON.stringify({ permissions: { deny } });
 }
 
-function config(workflow, role, env, cwd) {
+function config(workflow, role, env, cwd, tier: ModelTier | null = null) {
 	const setting = (field, fallback) =>
-		resolveSetting(workflow, role, field, fallback, env);
+		resolveSetting(workflow, role, field, fallback, env, tier);
 	const scope = `MDW_${workflow.toUpperCase()}${role ? `_${role.toUpperCase()}` : ""}`;
 	const provider = setting("PROVIDER", "codex");
 	const model = setting("MODEL", undefined);
@@ -311,6 +351,7 @@ export function timeoutSeconds(env = process.env) {
 export class AgentClient {
 	readonly cwd: string;
 	readonly workflow: string;
+	readonly tier: ModelTier | null;
 	#environment;
 	#run;
 	#interactive;
@@ -321,16 +362,32 @@ export class AgentClient {
 		run = runCommand,
 		interactive = runInteractiveCommand,
 		workflow = "review",
+		tier = null,
+	}: {
+		cwd?: string;
+		environment?: NodeJS.ProcessEnv;
+		run?: typeof runCommand;
+		interactive?: typeof runInteractiveCommand;
+		workflow?: string;
+		tier?: ModelTier | string | null;
 	} = {}) {
 		this.cwd = path.resolve(cwd);
 		this.#environment = { ...environment };
 		this.#run = run;
 		this.#interactive = interactive;
 		this.workflow = workflow;
+		this.tier = normalizeTier(tier);
 	}
 
-	config(role) {
-		return config(this.workflow, role, this.#environment, this.cwd);
+	config(role?: string, { tier }: { tier?: ModelTier | string | null } = {}) {
+		const effectiveTier = tier !== undefined ? normalizeTier(tier) : this.tier;
+		return config(
+			this.workflow,
+			role,
+			this.#environment,
+			this.cwd,
+			effectiveTier,
+		);
 	}
 
 	async check(

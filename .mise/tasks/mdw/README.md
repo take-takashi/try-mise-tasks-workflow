@@ -86,12 +86,14 @@ mise run mdw:issue:new "agy プロバイダーを追加したい"
 `mdw:review` は、ベースとヘッドの共通祖先からヘッドまでのコミット済みの差分を対象に、セキュリティ（OWASP ベース）・アーキテクチャ・運用・品質（テスト妥当性を含む）の 3 観点を並列に確認します。既定値は `main` と `HEAD` です。PR では実際のベースブランチに合わせてください。各観点のプロンプトは `.mise/tasks/mdw/prompts/review/` で調整できます。
 
 ```sh
+mise run mdw:triage --issue 47
+mise run mdw:review --base origin/main --head HEAD --tier low
 mise run mdw:review --base origin/main --head HEAD
 mise run mdw:review --base origin/main --head HEAD --incremental
 mise run mdw:review --base origin/main --head HEAD --roles security,quality
 ```
 
-指摘修正後の再レビューでは、`--incremental`（前回レビュー済みコミットからの増分差分）や `--since <ref>`、`--roles <csv>` を指定して高速・省トークンで再確認できます（共有差分の上限は環境変数 `MDW_REVIEW_DIFF_MAX_BYTES`、既定 `65536` バイト）。
+着手前に `mdw:triage` で Issue の難易度ティア（`low` / `medium` / `high`）を判定し、`mdw:review --tier <tier>` へ渡すことでモデル消費を抑えられます（ただし実際の差分規模や重要パスに応じて安全側へ自動切り上げされます。ティア別モデルは `.mdw/models.env` の `MDW_TIER_*` で設定します）。指摘修正後の再レビューでは、`--incremental`（前回レビュー済みコミットからの増分差分）や `--since <ref>`、`--roles <csv>` を指定して高速・省トークンで再確認できます（共有差分の上限は環境変数 `MDW_REVIEW_DIFF_MAX_BYTES`、既定 `65536` バイト）。
 
 未コミットの変更はこのタスクの対象に含まれません。依頼された変更が未コミットなら、それをレビュー済みとして扱わないでください。コミット、プッシュ、PR の作成やマージは、ユーザーの依頼に含まれる範囲で進めてください。
 
