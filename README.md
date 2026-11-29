@@ -222,6 +222,21 @@ mise run mdw:commit path/to/file1
 
 `--message` と `--message-file` を両方省略すると、共通の `AgentClient`（設定は `MDW_COMMIT_*` → `MDW_DEFAULT_*`）が差分から Conventional Commits 形式の日本語メッセージを生成します。結果は `commit_sha`・`branch`・`message`・`paths` を含む JSON で出力します。
 
+## Pull Request の作成・本番化・マージ
+
+`mdw:pr:create`・`mdw:pr:ready`・`mdw:pr:merge` を使うと、作業ブランチのプッシュから Draft PR 作成、レビュー・指摘修正後の本番 PR 化、マージまでをローカルの worktree を壊さずに進められます（認証済みの `gh` CLI が必要です）。
+
+```sh
+mise run mdw:pr:create --draft --title "feat(mdw): ..." --body-file .reviews/pr-body.md --issue 36
+mise run mdw:pr:ready --pr https://github.com/OWNER/REPO/pull/123
+mise run mdw:pr:merge --pr https://github.com/OWNER/REPO/pull/123 --method squash
+```
+
+- `mdw:pr:create` は既定で通常の Pull Request を作成し、自動化ワークフローでレビュー投稿・修正を先に回したい場合は `--draft` を指定して Draft PR を作成します。同じヘッド・ベースに対するオープンな PR が既にある場合は二重作成せず既存 PR の情報を返します。未コミットの変更がある場合や `main` ブランチ上では拒否するため、`--body-file` には `.reviews/pr-body.md` のように Git の無視対象となる worktree 内のファイルを指定してください（worktree 外のファイルや未追跡ファイルは拒否されます）。
+- `mdw:pr:ready` は Draft PR を本番 PR（Ready for review）へ切り替えます。すでに本番 PR であればべき等に成功を返します。現在の作業リポジトリの `origin` と異なるリポジトリの PR は拒否します。
+- `mdw:pr:merge` は `--method <squash|merge|rebase>` または環境変数 `MDW_PR_MERGE_METHOD` の順でマージ方式を解決し、GitHub REST API 経由でマージします（どちらも未指定の場合は明示指定を促してエラーになります）。現在の作業リポジトリの `origin` と異なるリポジトリの PR や Draft PR は拒否します。ローカルのブランチや worktree は変更しないため、マージ後の後片付けは `mdw:worktree:cleanup` で行ってください。
+- いずれのタスクも `--dry-run` で外部書き込みを行わずに計画を確認できます。
+
 ## 作業用 worktree
 
 リポジトリの変更は、作業ごとに `.worktree/` 内の worktree で進めます。作業中の AI はブランチ名を決め、次のタスクを呼び出します。
