@@ -358,7 +358,7 @@ mise run mdw:auto:run --issue 53 --verify "mise run check" --method squash --dry
 
 - 工程順: `mdw:start`（トリアージ＋worktree 作成）→ `implement`（`AgentClient` による実装・`docs/specs/` 更新・`--verify`・`docs:validate`）→ `mdw:submit`（コミット・Draft PR・レビュー・Judge・PR 投稿）→ `fix_loop`（未解決スレッドがあれば `mdw:review:fix` と `mdw:review --incremental` を最大 `--max-fix-iterations` 回、既定 2 回反復）→ `mdw:ship`（`--no-ship` 未指定かつ未解決スレッド 0 件の場合のみ実行）。
 - タイムアウト: `implement` は `MDW_IMPLEMENT_TIMEOUT_SECONDS`（既定 1200 秒）、`--verify` は `MDW_VERIFY_TIMEOUT_SECONDS`（既定 600 秒）、レビューは `MDW_REVIEW_TIMEOUT_SECONDS`（既定 600 秒）で個別に制御できます。
-- 安全前提: 実装工程では保護対象パス（`.git` / `.github` / `.mdw` / `.claude` / `.agents` / `mise*.toml` / `.env*`）やシンボリックリンク・ワークスペース外への変更を拒否し、`codex` などシェル実行を禁止できないプロバイダーは起動前に拒否します。
+- 安全前提: `implement` 役はサンドボックス内（ネットワーク遮断・worktree 外への書き込み禁止、秘密情報系環境変数を除外）でテスト・型チェック・lint 等のコマンド実行を許可しつつ、外部 URL・MCP・コミット／プッシュ／`gh` コマンドおよび保護対象パス（`.git` / `.github` / `.mdw` / `.claude` / `.agents` / `mise*.toml` / `.env*`）への書き込み禁止を維持します。実装完了後には HEAD 未変更・`.gitignore` 対象未変更・保護対象パス／シンボリックリンク／ワークスペース外変更の検査と、最終ゲートとしての `--verify` を MDW 側で実行します。保護対象パスへの書き込み禁止をプロバイダー側で指定できない `codex` は引き続き起動前に拒否します（`mdw:review:fix` では従来どおりコマンド実行自体を禁止します）。
 - 引き渡し: 検証失敗、`needs_human` 判定、修正反復の上限到達、または途中エラー時はマージや cleanup に進まず、Issue への状況コメントと `mdw:wait` ラベルを付与し、worktree と Draft PR を保持したまま終了コード 1 で停止します。
 
 ## 作業用 worktree

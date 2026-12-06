@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { timeoutSeconds } from "./agent-client.mts";
+import { stripSecretEnvironment, timeoutSeconds } from "./agent-client.mts";
 import { runCommand } from "./command.mts";
 import {
 	addIssueLabels,
@@ -45,26 +45,6 @@ const verificationConfigFiles = new Set([
 	"biome.json",
 	"biome.jsonc",
 	"tsconfig.json",
-]);
-const secretEnvPattern =
-	/(?:^|_)(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL)(?:$|_)/i;
-const explicitSecretEnvKeys = new Set([
-	"GH_TOKEN",
-	"GITHUB_TOKEN",
-	"OPENAI_API_KEY",
-	"CODEX_API_KEY",
-	"ANTHROPIC_API_KEY",
-	"ANTHROPIC_AUTH_TOKEN",
-	"MDW_ANTHROPIC_API_KEY",
-	"AWF_ANTHROPIC_API_KEY",
-	"REVIEW_ANTHROPIC_API_KEY",
-	"GEMINI_API_KEY",
-	"GOOGLE_API_KEY",
-	"AWS_ACCESS_KEY_ID",
-	"AWS_SECRET_ACCESS_KEY",
-	"AWS_SESSION_TOKEN",
-	"NPM_TOKEN",
-	"NODE_AUTH_TOKEN",
 ]);
 
 function hasControlChar(value) {
@@ -580,12 +560,7 @@ export function validateChangedPaths(changes, allowedPaths, cwd) {
 }
 
 export function verificationEnvironment(environment = process.env) {
-	const sanitized = {};
-	for (const [key, value] of Object.entries(environment)) {
-		if (explicitSecretEnvKeys.has(key) || secretEnvPattern.test(key)) continue;
-		sanitized[key] = value;
-	}
-	return sanitized;
+	return stripSecretEnvironment(environment);
 }
 
 function summarizeCommandOutput(stdout, stderr, maxChars = 500) {

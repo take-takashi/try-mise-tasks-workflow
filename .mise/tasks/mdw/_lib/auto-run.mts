@@ -6,6 +6,7 @@ import { run as runReviewFix } from "../review/fix.mts";
 import { run as runPost } from "../review/post.mts";
 import { run as runReview } from "../review.mts";
 import { AgentClient } from "./agent-client.mts";
+import { runCommand } from "./command.mts";
 import {
 	addIssueComment,
 	addIssueLabels,
@@ -139,10 +140,12 @@ function listSpecFiles(cwd: string) {
 export function buildImplementPrompt({
 	issue,
 	cwd,
+	verifyCommand,
 	promptDir = defaultPromptDir,
 }: {
 	issue: { number: number; title: string; body?: string; url?: string };
 	cwd: string;
+	verifyCommand?: string;
 	promptDir?: string;
 }) {
 	const guide = validateImplementPrompt(promptDir).trim();
@@ -168,6 +171,17 @@ export function buildImplementPrompt({
 			? `${rawBody.slice(0, maxIssueBodyChars)}\n…（省略）`
 			: rawBody || "（本文なし）";
 
+	const trimmedVerify =
+		typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+	const verifySection = trimmedVerify
+		? [
+				"",
+				"## 検証コマンド（参考）",
+				"実装完了後に MDW が実行する最終検証コマンドです。サンドボックス内で可能な範囲の確認に活用してください:",
+				asPlainText(trimmedVerify),
+			]
+		: [];
+
 	return [
 		guide,
 		"",
@@ -182,6 +196,7 @@ export function buildImplementPrompt({
 		intentSection,
 		"",
 		specsSection,
+		...verifySection,
 	].join("\n");
 }
 
@@ -439,6 +454,31 @@ export async function escalateAutoRunToWait({
 	return { wait_label: waitLabel, wait_comment: waitComment };
 }
 
+async function readHeadCommit(
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const { stdout } = await runCommand(["git", "rev-parse", "HEAD"], {
+		cwd,
+		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
+		timeout: 30,
+	});
+	return stdout.toString("utf8").trim();
+}
+
+async function assertHeadUnchanged(
+	headBefore: string,
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const headAfter = await readHeadCommit(cwd, { env });
+	if (headAfter !== headBefore) {
+		throw new Error(
+			"実装工程中に Git の HEAD が変更されたため中断しました。コミット操作は行わないでください。",
+		);
+	}
+}
+
 export async function runImplementStage({
 	issue,
 	tier = null,
@@ -461,11 +501,18 @@ export async function runImplementStage({
 		tier,
 	});
 	const settings = agent.config("implement");
-	agent.assertWritableProvider(settings, "implement");
+	agent.assertWritableProvider(settings, "implement", {
+		allowSandboxCommands: true,
+	});
 	await agent.check(["implement"], { log: console.error });
 
 	const ignoredBefore = await snapshotIgnoredFiles(worktreePath, { env });
-	const prompt = buildImplementPrompt({ issue, cwd: worktreePath });
+	const headBefore = await readHeadCommit(worktreePath, { env });
+	const prompt = buildImplementPrompt({
+		issue,
+		cwd: worktreePath,
+		verifyCommand,
+	});
 	const { data } = await agent.runWritableStructured(
 		settings,
 		prompt,
@@ -473,9 +520,11 @@ export async function runImplementStage({
 		{
 			allowWritePaths: [worktreePath],
 			denyWritePaths: writableDenyPaths,
+			allowSandboxCommands: true,
 			role: "implement",
 		},
 	);
+	await assertHeadUnchanged(headBefore, worktreePath, { env });
 	await assertNoIgnoredFileChanges(ignoredBefore, worktreePath, { env });
 	const parsed = validateImplementResult(data);
 

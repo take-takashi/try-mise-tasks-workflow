@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
 	AgentClient,
+	childEnvironment,
 	maxTimeoutSeconds,
 	resolveTimeoutRole,
 	timeoutSeconds,
@@ -525,6 +526,173 @@ test("runWritableStructured はシェル禁止可能なプロバイダーで最�
 			]);
 			assert.ok(settings.permissions.deny.includes("command(*)"));
 			assert.ok(settings.permissions.deny.includes("read_url(*)"));
+			assert.ok(settings.permissions.deny.includes("mcp(*)"));
+			assert.ok(
+				settings.permissions.deny.includes(
+					`write_file(${path.join(root, ".git")})`,
+				),
+			);
+			assert.ok(
+				settings.permissions.deny.includes(
+					`write_file(${path.join(root, ".claude")})`,
+				),
+			);
+			assert.ok(
+				settings.permissions.deny.includes(
+					`write_file(${path.join(root, ".github")})`,
+				),
+			);
+			assert.ok(
+				settings.permissions.deny.includes(
+					`write_file(${path.join(root, ".mdw")})`,
+				),
+			);
+		}
+	}
+});
+
+test("allowSandboxCommands 指定時にサンドボックス内コマンド許可と保護境界を両立する", async (t) => {
+	const root = executables(t);
+	const codexClient = new AgentClient({
+		cwd: root,
+		workflow: "auto",
+		environment: {
+			PATH: root,
+			MDW_AUTO_IMPLEMENT_PROVIDER: "codex",
+		},
+		run: async () => {
+			throw new Error("codex は起動されないはず");
+		},
+	});
+	await assert.rejects(
+		codexClient.runWritableStructured(
+			codexClient.config("implement"),
+			"implement prompt",
+			{ type: "object" },
+			{ allowSandboxCommands: true, role: "implement" },
+		),
+		/保護対象パスへの書き込み禁止をプロバイダー側で指定できないため codex は使用できません。MDW_AUTO_IMPLEMENT_PROVIDER/,
+	);
+
+	const apiEnv = childEnvironment(
+		"claude",
+		"api",
+		{
+			PATH: root,
+			MDW_ANTHROPIC_API_KEY: "sk-claude-api",
+			GH_TOKEN: "ghp-secret",
+			CUSTOM_SECRET_VALUE: "top-secret",
+		},
+		{ stripSecrets: true },
+	);
+	assert.equal(apiEnv.ANTHROPIC_API_KEY, "sk-claude-api");
+	assert.equal(apiEnv.MDW_ANTHROPIC_API_KEY, undefined);
+	assert.equal(apiEnv.GH_TOKEN, undefined);
+	assert.equal(apiEnv.CUSTOM_SECRET_VALUE, undefined);
+	assert.equal(apiEnv.PATH, root);
+
+	for (const provider of ["claude", "agy"]) {
+		const calls = [];
+		const client = new AgentClient({
+			cwd: root,
+			workflow: "auto",
+			environment: {
+				PATH: root,
+				MDW_AUTO_IMPLEMENT_PROVIDER: provider,
+				GH_TOKEN: "ghp-secret",
+				GITHUB_TOKEN: "github-secret",
+				AWS_SECRET_ACCESS_KEY: "aws-secret",
+				CUSTOM_API_TOKEN: "token-secret",
+			},
+			run: async (args, options) => {
+				calls.push({ args, options });
+				if (provider === "agy") {
+					return {
+						stdout: Buffer.from(
+							JSON.stringify({
+								status: "SUCCESS",
+								structured_output: { ok: true },
+								denied_actions: [],
+							}),
+						),
+						stderr: Buffer.alloc(0),
+					};
+				}
+				return {
+					stdout: Buffer.from(
+						JSON.stringify({
+							structured_output: { ok: true },
+							permission_denials: [],
+						}),
+					),
+					stderr: Buffer.alloc(0),
+				};
+			},
+		});
+		const result = await client.runWritableStructured(
+			client.config("implement"),
+			"implement prompt",
+			{ type: "object" },
+			{
+				allowWritePaths: [root],
+				denyWritePaths: [".github", ".mdw"],
+				allowSandboxCommands: true,
+				role: "implement",
+			},
+		);
+		assert.deepEqual(result, { data: { ok: true }, permissionDenials: 0 });
+		assert.equal(calls.length, 1);
+		const { args, options } = calls[0];
+		assert.equal(options.input, "implement prompt");
+		assert.equal(options.env.GH_TOKEN, undefined);
+		assert.equal(options.env.GITHUB_TOKEN, undefined);
+		assert.equal(options.env.AWS_SECRET_ACCESS_KEY, undefined);
+		assert.equal(options.env.CUSTOM_API_TOKEN, undefined);
+		assert.equal(options.env.PATH, root);
+
+		if (provider === "claude") {
+			assert.equal(args[args.indexOf("--permission-mode") + 1], "acceptEdits");
+			assert.equal(
+				args[args.indexOf("--tools") + 1],
+				"Read,Grep,Glob,Edit,Write,Bash",
+			);
+			assert.equal(args[args.indexOf("--setting-sources") + 1], "");
+			const claudeSettings = JSON.parse(args[args.indexOf("--settings") + 1]);
+			assert.deepEqual(claudeSettings.sandbox, {
+				enabled: true,
+				autoAllowBashIfSandboxed: true,
+				allowUnsandboxedCommands: false,
+				network: { allowedDomains: [] },
+			});
+			assert.ok(!claudeSettings.permissions.deny.includes("Bash(*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("WebFetch(*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("WebSearch(*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Bash(git push*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Bash(git commit*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Bash(git config*)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Bash(gh *)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Write(.git/**)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Edit(.github/**)"));
+			assert.ok(claudeSettings.permissions.deny.includes("Write(.mdw/**)"));
+		} else {
+			assert.ok(args.includes("--sandbox"));
+			assert.ok(args.includes("--disable-slash-commands"));
+			const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+			assert.equal(settings.agentMode, "");
+			assert.equal(settings.enableTerminalSandbox, true);
+			assert.equal(settings.toolPermission, "request-review");
+			assert.deepEqual(settings.permissions.allow, [
+				`read_file(${root})`,
+				`write_file(${root})`,
+				"command(*)",
+			]);
+			assert.ok(!settings.permissions.deny.includes("command(*)"));
+			assert.ok(settings.permissions.deny.includes("command(git push)"));
+			assert.ok(settings.permissions.deny.includes("command(git commit)"));
+			assert.ok(settings.permissions.deny.includes("command(git config)"));
+			assert.ok(settings.permissions.deny.includes("command(gh)"));
+			assert.ok(settings.permissions.deny.includes("read_url(*)"));
+			assert.ok(settings.permissions.deny.includes("execute_url(*)"));
 			assert.ok(settings.permissions.deny.includes("mcp(*)"));
 			assert.ok(
 				settings.permissions.deny.includes(
