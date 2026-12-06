@@ -49,7 +49,7 @@ mise run mdw:review --since <前回コミットSHA> --head HEAD
 
 出力先とレビュー対象は、`mise run mdw:review`を実行した場所のGit worktreeのルートです。worktreeのサブフォルダーから実行しても、そのworktree内の`.reviews/`に出力します。
 
-`--base`にはPRのベースとなるブランチまたはコミットを、`--head`にはレビュー対象のブランチまたはコミットを指定できます。既定値はそれぞれ`main`と`HEAD`です。ベースとヘッドの共通祖先からヘッドまでを比較するため、PRのベースブランチに合わせて`origin/main`などを指定してください。必要なコミット履歴がローカルにない場合は、あらかじめ取得してください。`MDW_REVIEW_TIMEOUT_SECONDS`で各CLIのタイムアウトを秒単位で変更できます。既定値は600秒です。実行前に以前の成果物を削除するため、レビューが失敗した場合、以前の`merged.json`は残りません。レビュー結果には機密情報が含まれる可能性があります。
+`--base`にはPRのベースとなるブランチまたはコミットを、`--head`にはレビュー対象のブランチまたはコミットを指定できます。既定値はそれぞれ`main`と`HEAD`です。ベースとヘッドの共通祖先からヘッドまでを比較するため、PRのベースブランチに合わせて`origin/main`などを指定してください。必要なコミット履歴がローカルにない場合は、あらかじめ取得してください。レビュー用CLIのタイムアウトは`MDW_REVIEW_TIMEOUT_SECONDS`で秒単位に変更できます（既定値は600秒。役割ごとのタイムアウト設定は後述の「プロバイダーとモデルの設定」を参照）。実行前に以前の成果物を削除するため、レビューが失敗した場合、以前の`merged.json`は残りません。レビュー結果には機密情報が含まれる可能性があります。
 
 ## Interview: 対話から intent を作る
 
@@ -132,7 +132,18 @@ mise run mdw:review --base origin/main --head HEAD --tier low
 
 レビュー設定は、役割ごとの`MDW_REVIEW_<ROLE>_*`、旧設定との互換用`AWF_REVIEW_<ROLE>_*`、レビュー共通の`MDW_REVIEW_*`、`MDW_DEFAULT_*`の順で解決します。どこにも値がない場合、プロバイダーは`codex`、エフォートは`medium`、課金方式は`subscription`を使い、モデルについては`--model`を渡さず各AI CLI側の既定モデルに委ねます。モデルとエフォートの組み合わせの利用可否は契約やCLIの設定によって異なるため、必要に応じて変更してください。
 
-レビュー範囲の`MDW_REVIEW_BASE`、`MDW_REVIEW_HEAD`と旧`AWF_REVIEW_BASE`、`AWF_REVIEW_HEAD`は読み込みません。代わりに`--base`、`--head`または部品の引数を使ってください。タイムアウトの旧`AWF_REVIEW_TIMEOUT_SECONDS`は引き続き読み込み、`MDW_REVIEW_TIMEOUT_SECONDS`を優先します。Claude APIキーには`MDW_ANTHROPIC_API_KEY`を使用し、旧`AWF_ANTHROPIC_API_KEY`も受け付けます。APIキーは`.mdw/models.env`やGit管理対象の設定ファイルには記載せず、環境変数または秘密情報管理ツールから渡してください。
+レビュー範囲の`MDW_REVIEW_BASE`、`MDW_REVIEW_HEAD`と旧`AWF_REVIEW_BASE`、`AWF_REVIEW_HEAD`、および旧タイムアウトの`AWF_REVIEW_TIMEOUT_SECONDS`は読み込みません。レビュー範囲には`--base`、`--head`または部品の引数を使ってください。Claude APIキーには`MDW_ANTHROPIC_API_KEY`を使用し、旧`AWF_ANTHROPIC_API_KEY`も受け付けます。APIキーは`.mdw/models.env`やGit管理対象の設定ファイルには記載せず、環境変数または秘密情報管理ツールから渡してください。
+
+タイムアウトは役割ごとに独立した環境変数で指定でき、各役割の環境変数 → `MDW_DEFAULT_TIMEOUT_SECONDS` → 役割ごとの既定値の順で解決します（1〜86400 秒の正の整数。他役割の設定や旧 `AWF_REVIEW_TIMEOUT_SECONDS` へのフォールバックはありません）。
+
+- `MDW_IMPLEMENT_TIMEOUT_SECONDS`: 実装工程（`mdw:auto:run` の `implement`）、既定 `1200` 秒
+- `MDW_REVIEW_TIMEOUT_SECONDS`: レビュー・Judge（`mdw:review` / `mdw:review:judge` 等）、既定 `600` 秒
+- `MDW_REVIEW_FIX_TIMEOUT_SECONDS`: レビュー指摘の自動修正（`mdw:review:fix`）、既定 `600` 秒
+- `MDW_VERIFY_TIMEOUT_SECONDS`: 検証コマンド実行（`--verify`）、既定 `600` 秒
+- `MDW_TRIAGE_TIMEOUT_SECONDS`: 難易度トリアージ（`mdw:triage`）、既定 `300` 秒
+- `MDW_COMMIT_TIMEOUT_SECONDS`: コミットメッセージ生成（`mdw:commit`）、既定 `300` 秒
+- `MDW_WORKTREE_TIMEOUT_SECONDS`: ブランチ名生成（`mdw:worktree:new`）、既定 `300` 秒
+- `MDW_DEFAULT_TIMEOUT_SECONDS`: 役割別設定が未指定の場合の共通タイムアウト
 
 共有の`.mdw/models.env`で全体の既定値を設定する例（`MDW_DEFAULT_MODEL`は任意で、未指定なら各CLIの既定モデルを使います）:
 
@@ -346,6 +357,7 @@ mise run mdw:auto:run --issue 53 --verify "mise run check" --method squash --dry
 ```
 
 - 工程順: `mdw:start`（トリアージ＋worktree 作成）→ `implement`（`AgentClient` による実装・`docs/specs/` 更新・`--verify`・`docs:validate`）→ `mdw:submit`（コミット・Draft PR・レビュー・Judge・PR 投稿）→ `fix_loop`（未解決スレッドがあれば `mdw:review:fix` と `mdw:review --incremental` を最大 `--max-fix-iterations` 回、既定 2 回反復）→ `mdw:ship`（`--no-ship` 未指定かつ未解決スレッド 0 件の場合のみ実行）。
+- タイムアウト: `implement` は `MDW_IMPLEMENT_TIMEOUT_SECONDS`（既定 1200 秒）、`--verify` は `MDW_VERIFY_TIMEOUT_SECONDS`（既定 600 秒）、レビューは `MDW_REVIEW_TIMEOUT_SECONDS`（既定 600 秒）で個別に制御できます。
 - 安全前提: 実装工程では保護対象パス（`.git` / `.github` / `.mdw` / `.claude` / `.agents` / `mise*.toml` / `.env*`）やシンボリックリンク・ワークスペース外への変更を拒否し、`codex` などシェル実行を禁止できないプロバイダーは起動前に拒否します。
 - 引き渡し: 検証失敗、`needs_human` 判定、修正反復の上限到達、または途中エラー時はマージや cleanup に進まず、Issue への状況コメントと `mdw:wait` ラベルを付与し、worktree と Draft PR を保持したまま終了コード 1 で停止します。
 

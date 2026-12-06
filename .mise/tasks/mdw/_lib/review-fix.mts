@@ -605,7 +605,7 @@ export async function runVerificationCommand(
 ) {
 	if (!verifyCommand)
 		return { skipped: true, ok: true, code: 0, output_excerpt: "" };
-	const timeout = timeoutSeconds(env);
+	const timeout = timeoutSeconds("verify", env);
 	const { stdout, stderr, code, signal } = await runCommand(
 		["sh", "-c", verifyCommand],
 		{

@@ -13,6 +13,7 @@ import {
 	resolveLinkedIssueNumber,
 	resolveMaxIterations,
 	resolveVerifyCommand,
+	runVerificationCommand,
 	validateFixPlan,
 	verificationEnvironment,
 } from "../.mise/tasks/mdw/_lib/review-fix.mts";
@@ -1132,4 +1133,35 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 	assert.deepEqual(fIgnored.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
+});
+
+test("検証コマンドは MDW_VERIFY_TIMEOUT_SECONDS を独立して参照する", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mdw-verify-timeout-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+	const ok = await runVerificationCommand("true", {
+		cwd: dir,
+		env: {
+			...process.env,
+			MDW_REVIEW_TIMEOUT_SECONDS: "invalid",
+			MDW_VERIFY_TIMEOUT_SECONDS: "10",
+		},
+	});
+	assert.equal(ok.ok, true);
+
+	await assert.rejects(
+		runVerificationCommand("sleep 3", {
+			cwd: dir,
+			env: { ...process.env, MDW_VERIFY_TIMEOUT_SECONDS: "1" },
+		}),
+		/タイムアウト/,
+	);
+
+	await assert.rejects(
+		runVerificationCommand("true", {
+			cwd: dir,
+			env: { ...process.env, MDW_VERIFY_TIMEOUT_SECONDS: "0" },
+		}),
+		/MDW_VERIFY_TIMEOUT_SECONDS.*正の整数/,
+	);
 });

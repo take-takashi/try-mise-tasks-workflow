@@ -21,6 +21,7 @@ export async function review(
 		settings,
 		prompt,
 		schema,
+		{ role },
 	);
 	validateReview(data);
 	if (permissionDenials) {
