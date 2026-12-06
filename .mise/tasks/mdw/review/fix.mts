@@ -6,7 +6,7 @@
 //USAGE flag "--max-iterations <n>" help="最大反復回数（1〜5、既定 1）"
 //USAGE flag "--dry-run" help="ファイル変更や外部書き込みを行わず対象確認と計画だけを表示する"
 
-import { AgentClient } from "../_lib/agent-client.mts";
+import { AgentClient, timeoutSeconds } from "../_lib/agent-client.mts";
 import { cli, isMainModule } from "../_lib/cli.mts";
 import { verifyOpenPullRequest } from "../_lib/github-pr.mts";
 import {
@@ -56,9 +56,11 @@ export async function run({
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 } = {}) {
-	// 反復上限・検証コマンド・修正用プロンプトの妥当性を先に検証する。
+	// 反復上限・検証コマンド・タイムアウト・修正用プロンプトの妥当性を先に検証する。
 	const maxIterations = resolveMaxIterations(rawMaxIterations);
 	const verifyCommand = resolveVerifyCommand(verify, env);
+	timeoutSeconds("review_fix", env);
+	if (verifyCommand) timeoutSeconds("verify", env);
 	validateFixPrompt();
 
 	// 対象のオープンな Pull Request を確認し、紐づく Issue 番号を特定する。

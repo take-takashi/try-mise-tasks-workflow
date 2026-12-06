@@ -334,18 +334,90 @@ export function childEnvironment(provider, billing, environment = process.env) {
 	}
 	return env;
 }
-export function timeoutSeconds(env = process.env) {
-	const raw =
-		env.MDW_REVIEW_TIMEOUT_SECONDS ?? env.AWF_REVIEW_TIMEOUT_SECONDS ?? "600";
-	if (
-		!/^\s*\+?\d+\s*$/.test(raw) ||
-		!Number.isSafeInteger(Number(raw)) ||
-		Number(raw) < 1
-	)
+export const maxTimeoutSeconds = 86400;
+
+export const timeoutConfigs = {
+	implement: {
+		envKey: "MDW_IMPLEMENT_TIMEOUT_SECONDS",
+		defaultSeconds: 1200,
+	},
+	review: {
+		envKey: "MDW_REVIEW_TIMEOUT_SECONDS",
+		defaultSeconds: 600,
+	},
+	review_fix: {
+		envKey: "MDW_REVIEW_FIX_TIMEOUT_SECONDS",
+		defaultSeconds: 600,
+	},
+	verify: {
+		envKey: "MDW_VERIFY_TIMEOUT_SECONDS",
+		defaultSeconds: 600,
+	},
+	triage: {
+		envKey: "MDW_TRIAGE_TIMEOUT_SECONDS",
+		defaultSeconds: 300,
+	},
+	commit: {
+		envKey: "MDW_COMMIT_TIMEOUT_SECONDS",
+		defaultSeconds: 300,
+	},
+	worktree: {
+		envKey: "MDW_WORKTREE_TIMEOUT_SECONDS",
+		defaultSeconds: 300,
+	},
+} as const;
+
+export type TimeoutRole = keyof typeof timeoutConfigs;
+
+export function resolveTimeoutRole(
+	workflow: string,
+	role?: string,
+): TimeoutRole {
+	if (role === "implement" || workflow === "implement" || workflow === "auto") {
+		return "implement";
+	}
+	if (workflow === "review_fix" || (workflow === "review" && role === "fix")) {
+		return "review_fix";
+	}
+	if (Object.hasOwn(timeoutConfigs, workflow)) {
+		return workflow as TimeoutRole;
+	}
+	throw new Error(
+		`不明なタイムアウト役割です: ${workflow}${role ? `:${role}` : ""}`,
+	);
+}
+
+function parseTimeoutSeconds(key: string, raw: string) {
+	const trimmed = raw.trim();
+	if (!/^\+?\d+$/.test(trimmed)) {
 		throw new Error(
-			"MDW_REVIEW_TIMEOUT_SECONDS は正の整数を指定してください。",
+			`${key} は 1 以上 ${maxTimeoutSeconds} 以下の正の整数を指定してください。`,
 		);
-	return Number(raw);
+	}
+	const value = Number(trimmed);
+	if (!Number.isSafeInteger(value) || value < 1 || value > maxTimeoutSeconds) {
+		throw new Error(
+			`${key} は 1 以上 ${maxTimeoutSeconds} 以下の正の整数を指定してください。`,
+		);
+	}
+	return value;
+}
+
+export function timeoutSeconds(
+	role: TimeoutRole = "review",
+	env: NodeJS.ProcessEnv = process.env,
+) {
+	if (!Object.hasOwn(timeoutConfigs, role)) {
+		throw new Error(`不明なタイムアウト役割です: ${String(role)}`);
+	}
+	const { envKey, defaultSeconds } = timeoutConfigs[role];
+	for (const key of [envKey, "MDW_DEFAULT_TIMEOUT_SECONDS"]) {
+		const raw = env[key];
+		if (typeof raw === "string" && raw.trim() !== "") {
+			return parseTimeoutSeconds(key, raw);
+		}
+	}
+	return defaultSeconds;
 }
 // 一つの実行環境を保持し、認証確認と AI CLI の呼び出しに同じ設定を使う。
 export class AgentClient {
@@ -390,12 +462,25 @@ export class AgentClient {
 		);
 	}
 
+	timeoutSeconds(role?: string) {
+		return timeoutSeconds(
+			resolveTimeoutRole(this.workflow, role),
+			this.#environment,
+		);
+	}
+
 	async check(
 		reviewers = this.workflow === "review" ? Object.keys(roles) : [undefined],
 		{ log = console.log } = {},
 	) {
-		if (!["interview", "issue"].includes(this.workflow))
-			timeoutSeconds(this.#environment);
+		if (!["interview", "issue"].includes(this.workflow)) {
+			const timeoutRoles = new Set(
+				reviewers.map((role) => resolveTimeoutRole(this.workflow, role)),
+			);
+			for (const timeoutRole of timeoutRoles) {
+				timeoutSeconds(timeoutRole, this.#environment);
+			}
+		}
 		for (const role of reviewers) {
 			const { provider, billing, executable } = this.config(role);
 			const env = childEnvironment(provider, billing, this.#environment);
@@ -497,11 +582,12 @@ export class AgentClient {
 			claudeExtraArgs = [],
 			agySettings,
 			agyInput,
+			role,
 		},
 	) {
 		const { provider, model, effort, billing, executable } = settings;
 		const env = childEnvironment(provider, billing, this.#environment);
-		const timeout = timeoutSeconds(this.#environment);
+		const timeout = this.timeoutSeconds(role);
 		let data: ReturnType<typeof readJson>;
 		let permissionDenials = 0;
 		if (provider === "codex") {
@@ -631,7 +717,10 @@ export class AgentClient {
 		settings,
 		prompt,
 		schema,
-		{ tools = "Read,Grep,Glob,Bash" } = {},
+		{
+			tools = "Read,Grep,Glob,Bash",
+			role,
+		}: { tools?: string; role?: string } = {},
 	) {
 		return await this.#executeStructured(settings, prompt, schema, {
 			codexSandbox: "read-only",
@@ -639,6 +728,7 @@ export class AgentClient {
 			claudePermissionMode: "plan",
 			agySettings: agyReadOnlySettings(tools),
 			agyInput: agyStructuredPrompt(prompt, tools),
+			role,
 		});
 	}
 
@@ -681,6 +771,7 @@ export class AgentClient {
 				denyWritePaths,
 			}),
 			agyInput: prompt,
+			role,
 		});
 	}
 }

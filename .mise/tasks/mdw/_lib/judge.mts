@@ -136,6 +136,7 @@ export async function judgeFindings({
 		settings,
 		prompt,
 		decisionSchema,
+		{ role: "judge" },
 	);
 	const decisions = validateDecisions(data?.decisions, candidates);
 	const label = provider === "claude" ? "Claude" : provider;

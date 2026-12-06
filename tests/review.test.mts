@@ -36,7 +36,7 @@ test("MDW設定を優先し、従来のAWF設定と秘密情報の分離を保�
 		AWF_REVIEW_SECURITY_MODEL: "old-model",
 		MDW_DEFAULT_MODEL: "default-model",
 	};
-	assert.equal(timeoutSeconds(env), 31);
+	assert.equal(timeoutSeconds("review", env), 600);
 	assert.equal(
 		resolveReviewSetting("security", "MODEL", "fallback", env),
 		"old-model",
@@ -48,7 +48,7 @@ test("MDW設定を優先し、従来のAWF設定と秘密情報の分離を保�
 	env.MDW_REVIEW_TIMEOUT_SECONDS = "12";
 	env.MDW_ANTHROPIC_API_KEY = "new-key";
 	env.MDW_REVIEW_SECURITY_MODEL = "new-model";
-	assert.equal(timeoutSeconds(env), 12);
+	assert.equal(timeoutSeconds("review", env), 12);
 	assert.equal(
 		resolveReviewSetting("security", "MODEL", "fallback", env),
 		"new-model",
@@ -66,8 +66,8 @@ test("MDW設定を優先し、従来のAWF設定と秘密情報の分離を保�
 		undefined,
 	);
 	assert.throws(
-		() => timeoutSeconds({ MDW_REVIEW_TIMEOUT_SECONDS: "0" }),
-		/正の整数/,
+		() => timeoutSeconds("review", { MDW_REVIEW_TIMEOUT_SECONDS: "0" }),
+		/MDW_REVIEW_TIMEOUT_SECONDS.*正の整数/,
 	);
 	assert.throws(
 		() => childEnvironment("claude", "api", {}),

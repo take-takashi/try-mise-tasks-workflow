@@ -570,6 +570,48 @@ test("異常系・権限・安全性: 不正引数・codex・保護パス・シ�
 	assert.equal(codexDenied.status, 1);
 	assert.match(codexDenied.stderr, /codex は使用できません/);
 
+	const invalidImplementTimeout = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:auto:run",
+			"--issue",
+			"53",
+			"--verify",
+			"true",
+			"--method",
+			"squash",
+		],
+		root,
+		{ ...env, MDW_IMPLEMENT_TIMEOUT_SECONDS: "0" },
+	);
+	assert.equal(invalidImplementTimeout.status, 1);
+	assert.match(
+		invalidImplementTimeout.stderr,
+		/MDW_IMPLEMENT_TIMEOUT_SECONDS.*正の整数/,
+	);
+
+	const invalidVerifyTimeout = runCmd(
+		[
+			"mise",
+			"run",
+			"mdw:auto:run",
+			"--issue",
+			"53",
+			"--verify",
+			"true",
+			"--method",
+			"squash",
+		],
+		root,
+		{ ...env, MDW_VERIFY_TIMEOUT_SECONDS: "0" },
+	);
+	assert.equal(invalidVerifyTimeout.status, 1);
+	assert.match(
+		invalidVerifyTimeout.stderr,
+		/MDW_VERIFY_TIMEOUT_SECONDS.*正の整数/,
+	);
+
 	// 権限・安全性: 保護パス・ワークスペース外・シンボリックリンク拒否。
 	assert.throws(
 		() =>

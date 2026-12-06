@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { AgentClient } from "../.mise/tasks/mdw/_lib/agent-client.mts";
+import {
+	AgentClient,
+	maxTimeoutSeconds,
+	resolveTimeoutRole,
+	timeoutSeconds,
+} from "../.mise/tasks/mdw/_lib/agent-client.mts";
 
 function executables(t) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdw-agent-config-"));
@@ -543,4 +548,241 @@ test("runWritableStructured はシェル禁止可能なプロバイダーで最�
 			);
 		}
 	}
+});
+
+test("タイムアウト設定は役割ごとに分離され、後方互換フォールバックを持たず境界値を検証する", async (t) => {
+	const root = executables(t);
+
+	// 役割ごとの既定値（implement: 1200秒、review / review_fix / verify: 600秒、軽量生成系: 300秒）。
+	assert.equal(timeoutSeconds("implement", {}), 1200);
+	assert.equal(timeoutSeconds("review", {}), 600);
+	assert.equal(timeoutSeconds("review_fix", {}), 600);
+	assert.equal(timeoutSeconds("verify", {}), 600);
+	assert.equal(timeoutSeconds("triage", {}), 300);
+	assert.equal(timeoutSeconds("commit", {}), 300);
+	assert.equal(timeoutSeconds("worktree", {}), 300);
+
+	// 役割ごとに独立した環境変数が優先され、他役割の設定や旧 AWF_REVIEW_TIMEOUT_SECONDS にはフォールバックしない。
+	assert.equal(
+		timeoutSeconds("review", { AWF_REVIEW_TIMEOUT_SECONDS: "31" }),
+		600,
+	);
+	assert.equal(
+		timeoutSeconds("review", { AWF_REVIEW_TIMEOUT_SECONDS: "invalid" }),
+		600,
+	);
+	assert.equal(
+		timeoutSeconds("implement", { MDW_REVIEW_TIMEOUT_SECONDS: "45" }),
+		1200,
+	);
+	assert.equal(
+		timeoutSeconds("implement", { MDW_REVIEW_TIMEOUT_SECONDS: "invalid" }),
+		1200,
+	);
+	assert.equal(
+		timeoutSeconds("review", { MDW_IMPLEMENT_TIMEOUT_SECONDS: "1800" }),
+		600,
+	);
+	assert.equal(
+		timeoutSeconds("verify", { MDW_REVIEW_TIMEOUT_SECONDS: "15" }),
+		600,
+	);
+	assert.equal(
+		timeoutSeconds("implement", {
+			MDW_IMPLEMENT_TIMEOUT_SECONDS: "1800",
+			MDW_DEFAULT_TIMEOUT_SECONDS: "400",
+		}),
+		1800,
+	);
+	assert.equal(
+		timeoutSeconds("implement", {
+			MDW_IMPLEMENT_TIMEOUT_SECONDS: "   ",
+			MDW_DEFAULT_TIMEOUT_SECONDS: "400",
+		}),
+		400,
+	);
+	assert.equal(
+		timeoutSeconds("verify", { MDW_VERIFY_TIMEOUT_SECONDS: "900" }),
+		900,
+	);
+	assert.equal(
+		timeoutSeconds("review_fix", { MDW_REVIEW_FIX_TIMEOUT_SECONDS: "720" }),
+		720,
+	);
+	assert.equal(
+		timeoutSeconds("triage", { MDW_TRIAGE_TIMEOUT_SECONDS: "90" }),
+		90,
+	);
+	assert.equal(
+		timeoutSeconds("commit", { MDW_COMMIT_TIMEOUT_SECONDS: "60" }),
+		60,
+	);
+	assert.equal(
+		timeoutSeconds("worktree", { MDW_WORKTREE_TIMEOUT_SECONDS: "75" }),
+		75,
+	);
+
+	// 境界値・異常系: 1〜maxTimeoutSeconds の正の整数のみ許可し、範囲外・非整数・不明役割を拒否する。
+	assert.equal(
+		timeoutSeconds("review", { MDW_REVIEW_TIMEOUT_SECONDS: "1" }),
+		1,
+	);
+	assert.equal(
+		timeoutSeconds("review", {
+			MDW_REVIEW_TIMEOUT_SECONDS: String(maxTimeoutSeconds),
+		}),
+		maxTimeoutSeconds,
+	);
+	assert.equal(
+		timeoutSeconds("implement", { MDW_IMPLEMENT_TIMEOUT_SECONDS: " +150 " }),
+		150,
+	);
+	for (const bad of [
+		"0",
+		"-1",
+		"1.5",
+		"abc",
+		String(maxTimeoutSeconds + 1),
+		"9007199254740992",
+	]) {
+		assert.throws(
+			() => timeoutSeconds("implement", { MDW_IMPLEMENT_TIMEOUT_SECONDS: bad }),
+			/MDW_IMPLEMENT_TIMEOUT_SECONDS.*正の整数/,
+		);
+	}
+	assert.throws(
+		() => timeoutSeconds("implement", { MDW_DEFAULT_TIMEOUT_SECONDS: "0" }),
+		/MDW_DEFAULT_TIMEOUT_SECONDS.*正の整数/,
+	);
+	assert.throws(
+		() => timeoutSeconds("unknown" as "review", {}),
+		/不明なタイムアウト役割/,
+	);
+	assert.throws(() => resolveTimeoutRole("unknown"), /不明なタイムアウト役割/);
+
+	// AgentClient が workflow / role に応じた独立タイムアウトで check と CLI 実行を行う。
+	const makeRun = (calls) => async (args, options) => {
+		calls.push({ args, options });
+		if (args[1] === "models") {
+			return {
+				stdout: Buffer.from("gemini-4-neon-medium\n"),
+				stderr: Buffer.alloc(0),
+			};
+		}
+		return {
+			stdout: Buffer.from(
+				JSON.stringify({
+					status: "SUCCESS",
+					structured_output: { ok: true },
+					denied_actions: [],
+				}),
+			),
+			stderr: Buffer.alloc(0),
+		};
+	};
+
+	const implementCalls = [];
+	const implementClient = new AgentClient({
+		cwd: root,
+		workflow: "auto",
+		environment: {
+			PATH: root,
+			MDW_DEFAULT_PROVIDER: "agy",
+			MDW_REVIEW_TIMEOUT_SECONDS: "invalid",
+		},
+		run: makeRun(implementCalls),
+	});
+	await implementClient.check(["implement"], { log: () => {} });
+	await implementClient.runWritableStructured(
+		implementClient.config("implement"),
+		"implement prompt",
+		{ type: "object" },
+		{ role: "implement" },
+	);
+	const implementLast = implementCalls.at(-1);
+	assert.equal(implementLast.options.timeout, 1200);
+	assert.equal(
+		implementLast.args[implementLast.args.indexOf("--print-timeout") + 1],
+		"1200s",
+	);
+
+	const customImplementCalls = [];
+	const customImplementClient = new AgentClient({
+		cwd: root,
+		workflow: "auto",
+		environment: {
+			PATH: root,
+			MDW_DEFAULT_PROVIDER: "agy",
+			MDW_IMPLEMENT_TIMEOUT_SECONDS: "1500",
+			MDW_REVIEW_TIMEOUT_SECONDS: "100",
+		},
+		run: makeRun(customImplementCalls),
+	});
+	await customImplementClient.runWritableStructured(
+		customImplementClient.config("implement"),
+		"implement prompt",
+		{ type: "object" },
+		{ role: "implement" },
+	);
+	const customLast = customImplementCalls.at(-1);
+	assert.equal(customLast.options.timeout, 1500);
+	assert.equal(
+		customLast.args[customLast.args.indexOf("--print-timeout") + 1],
+		"1500s",
+	);
+
+	const reviewCalls = [];
+	const reviewClient = new AgentClient({
+		cwd: root,
+		workflow: "review",
+		environment: {
+			PATH: root,
+			MDW_DEFAULT_PROVIDER: "agy",
+			MDW_IMPLEMENT_TIMEOUT_SECONDS: "invalid",
+			MDW_REVIEW_TIMEOUT_SECONDS: "480",
+		},
+		run: makeRun(reviewCalls),
+	});
+	await reviewClient.check(["security"], { log: () => {} });
+	await reviewClient.runStructured(
+		reviewClient.config("security"),
+		"review prompt",
+		{ type: "object" },
+		{ role: "security" },
+	);
+	assert.equal(reviewCalls.at(-1).options.timeout, 480);
+
+	const triageCalls = [];
+	const triageClient = new AgentClient({
+		cwd: root,
+		workflow: "triage",
+		environment: {
+			PATH: root,
+			MDW_DEFAULT_PROVIDER: "agy",
+			MDW_REVIEW_TIMEOUT_SECONDS: "999",
+		},
+		run: makeRun(triageCalls),
+	});
+	await triageClient.runStructured(
+		triageClient.config(),
+		"triage prompt",
+		{ type: "object" },
+		{ tools: "" },
+	);
+	assert.equal(triageCalls.at(-1).options.timeout, 300);
+
+	const badImplementClient = new AgentClient({
+		cwd: root,
+		workflow: "auto",
+		environment: {
+			PATH: root,
+			MDW_DEFAULT_PROVIDER: "agy",
+			MDW_IMPLEMENT_TIMEOUT_SECONDS: "0",
+		},
+		run: makeRun([]),
+	});
+	await assert.rejects(
+		badImplementClient.check(["implement"], { log: () => {} }),
+		/MDW_IMPLEMENT_TIMEOUT_SECONDS.*正の整数/,
+	);
 });

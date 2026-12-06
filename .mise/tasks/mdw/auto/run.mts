@@ -10,7 +10,7 @@
 //USAGE flag "--allow-untrusted-issue" help="OWNER / MEMBER / COLLABORATOR 以外の投稿者による Issue でも実行を許可する"
 //USAGE flag "--dry-run" help="外部書き込みや実装を行わず実行計画だけを表示する"
 
-import { AgentClient } from "../_lib/agent-client.mts";
+import { AgentClient, timeoutSeconds } from "../_lib/agent-client.mts";
 import {
 	escalateAutoRunToWait,
 	resolveAutoMaxFixIterations,
@@ -68,13 +68,15 @@ export async function run({
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 } = {}) {
-	// 必須引数・検証コマンド・マージ方式・プロンプト・書き込み対応プロバイダーを起動前に検証する。
+	// 必須引数・検証コマンド・マージ方式・プロンプト・タイムアウト・書き込み対応プロバイダーを起動前に検証する。
 	const issueNumber = parseIssueNumber(issue);
 	const baseBranch = validateBaseBranch(base);
 	const verifyCommand = resolveAutoVerifyCommand(verify, env);
 	const resolvedMethod = noShip ? null : resolveMergeMethod(method, env);
 	const maxFixIterations = resolveAutoMaxFixIterations(rawMaxFixIterations);
 	validateImplementPrompt();
+	timeoutSeconds("implement", env);
+	timeoutSeconds("verify", env);
 	const preflightAgent = new AgentClient({
 		cwd,
 		environment: env,
