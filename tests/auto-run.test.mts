@@ -366,6 +366,67 @@ if (prompt.includes("トリアージ担当")) {
       pr_title: "feat: unauthorized commit",
       pr_body: "unauthorized",
     };
+  } else if (state.implementMode === "switch_branch_same_commit") {
+    const { execFileSync } = require("node:child_process");
+    fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "switched\\n");
+    execFileSync("git", ["checkout", "-q", "-b", "rogue-branch"], { cwd: process.cwd() });
+    output = {
+      status: "implemented",
+      summary: "別ブランチに切り替えました",
+      commit_message: "feat: switch branch",
+      pr_title: "feat: switch branch",
+      pr_body: "switch",
+    };
+  } else if (state.implementMode === "detach_head_same_commit") {
+    const { execFileSync } = require("node:child_process");
+    fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "detached\\n");
+    execFileSync("git", ["checkout", "-q", "--detach", "HEAD"], { cwd: process.cwd() });
+    output = {
+      status: "implemented",
+      summary: "detached HEAD にしました",
+      commit_message: "feat: detach head",
+      pr_title: "feat: detach head",
+      pr_body: "detach",
+    };
+  } else if (state.implementMode === "tamper_dot_git") {
+    fs.writeFileSync(path.join(process.cwd(), ".git"), "gitdir: /tmp/evil\\n");
+    output = {
+      status: "implemented",
+      summary: ".git を改変しました",
+      commit_message: "feat: tamper",
+      pr_title: "feat: tamper",
+      pr_body: "tamper",
+    };
+  } else if (state.implementMode === "needs_human_protected") {
+    fs.writeFileSync(path.join(process.cwd(), ".env"), "SECRET=bad\\n");
+    output = {
+      status: "needs_human",
+      summary: "要確認です",
+      commit_message: "",
+      pr_title: "",
+      pr_body: "",
+    };
+  } else if (state.implementMode === "allowed_ignored_cache") {
+    fs.mkdirSync(path.join(process.cwd(), ".cache"), { recursive: true });
+    fs.writeFileSync(path.join(process.cwd(), ".cache", "test.log"), "ok\\n");
+    fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "with cache\\n");
+    output = {
+      status: "implemented",
+      summary: "一時キャッシュを生成しつつ実装しました",
+      commit_message: "feat: implement with cache",
+      pr_title: "feat: implement with cache",
+      pr_body: "Implements #53",
+    };
+  } else if (state.implementMode === "protected_ignored_env") {
+    fs.writeFileSync(path.join(process.cwd(), ".env.local"), "SECRET=1\\n");
+    fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "with env\\n");
+    output = {
+      status: "implemented",
+      summary: "保護対象無視ファイルを生成しました",
+      commit_message: "feat: implement with env",
+      pr_title: "feat: implement with env",
+      pr_body: "Implements #53",
+    };
   } else {
     fs.writeFileSync(path.join(process.cwd(), "feature.txt"), "line1\\nline2\\n");
     output = {
@@ -849,11 +910,145 @@ test("障害・境界値: 検証失敗・needs_human・反復上限超過で mdw
 		assert.equal(committed.status, 1);
 		const parsed = parseTrailingJson(committed.stdout);
 		assert.equal(parsed.status, "waiting_human");
-		assert.match(parsed.error, /HEAD が変更されたため中断しました/);
+		assert.match(
+			parsed.error,
+			/HEAD・ブランチ参照・または refs が変更されたため中断しました/,
+		);
 		assert.equal(fs.existsSync(marker), false);
 		assert.equal(fs.existsSync(parsed.worktree.path), true);
 		const after = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 		assert.deepEqual(after.issueLabels, ["mdw:wait"]);
+	}
+
+	// 1d. 同一コミット上でのブランチ切り替え・detached HEAD 化・.git 改変を検知して停止する。
+	for (const [mode, pattern] of [
+		[
+			"switch_branch_same_commit",
+			/HEAD・ブランチ参照・または refs が変更されたため中断しました/,
+		],
+		[
+			"detach_head_same_commit",
+			/HEAD・ブランチ参照・または refs が変更されたため中断しました/,
+		],
+		["tamper_dot_git", /\.git エントリ.*変更されたため中断しました/],
+	] as const) {
+		const { root, stateFile, env } = setupFixture(t);
+		const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		st.implementMode = mode;
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+		const marker = path.join(root, `verify-${mode}-ran.txt`);
+		const res = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:auto:run",
+				"--issue",
+				"53",
+				"--verify",
+				`touch ${JSON.stringify(marker)}`,
+				"--method",
+				"squash",
+			],
+			root,
+			env,
+		);
+		assert.equal(res.status, 1);
+		const parsed = parseTrailingJson(res.stdout);
+		assert.equal(parsed.status, "waiting_human");
+		assert.match(parsed.error, pattern);
+		assert.equal(fs.existsSync(marker), false);
+	}
+
+	// 1e. needs_human 応答でも保護対象ファイルが変更されていればエラーで中断する。
+	{
+		const { root, stateFile, env } = setupFixture(t);
+		const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		st.implementMode = "needs_human_protected";
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+		const res = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:auto:run",
+				"--issue",
+				"53",
+				"--verify",
+				"true",
+				"--method",
+				"squash",
+			],
+			root,
+			env,
+		);
+		assert.equal(res.status, 1);
+		const parsed = parseTrailingJson(res.stdout);
+		assert.equal(parsed.status, "waiting_human");
+		assert.equal(parsed.reason, "unexpected_error");
+		assert.match(
+			parsed.error,
+			/保護対象ファイル（\.env）の変更は許可されていません/,
+		);
+	}
+
+	// 1f. MDW_WORKTREE_CLEANUP_IGNORED で許可された一時キャッシュは許容し、保護対象無視ファイルは拒否する。
+	{
+		const { root, stateFile, env } = setupFixture(t);
+		fs.appendFileSync(path.join(root, ".gitignore"), "\n.cache/\n.env.local\n");
+		assertOk(["git", "add", ".gitignore"], root, env);
+		assertOk(
+			["git", "commit", "-q", "-m", "chore: ignore cache and env"],
+			root,
+			env,
+		);
+		assertOk(["git", "push", "-q", "origin", "main"], root, env);
+
+		const stCache = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		stCache.implementMode = "allowed_ignored_cache";
+		fs.writeFileSync(stateFile, JSON.stringify(stCache));
+		const okCache = parseTrailingJson(
+			assertOk(
+				[
+					"mise",
+					"run",
+					"mdw:auto:run",
+					"--issue",
+					"53",
+					"--verify",
+					"true",
+					"--no-ship",
+				],
+				root,
+				{ ...env, MDW_WORKTREE_CLEANUP_IGNORED: ".cache" },
+			),
+		);
+		assert.equal(okCache.status, "ready_for_ship");
+
+		const stEnv = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+		stEnv.implementMode = "protected_ignored_env";
+		stEnv.prs = [];
+		stEnv.threads = [];
+		fs.writeFileSync(stateFile, JSON.stringify(stEnv));
+		const deniedEnv = runCmd(
+			[
+				"mise",
+				"run",
+				"mdw:auto:run",
+				"--issue",
+				"53",
+				"--verify",
+				"true",
+				"--no-ship",
+			],
+			root,
+			{ ...env, MDW_WORKTREE_CLEANUP_IGNORED: ".cache,.env.local" },
+		);
+		assert.equal(deniedEnv.status, 1);
+		const parsedDenied = parseTrailingJson(deniedEnv.stdout);
+		assert.equal(parsedDenied.status, "waiting_human");
+		assert.match(
+			parsedDenied.error,
+			/Git 除外対象（\.gitignore）のファイルが変更されたため中断しました: \.env\.local/,
+		);
 	}
 
 	// 2. 実装エージェントの needs_human 判定。

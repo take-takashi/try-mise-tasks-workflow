@@ -201,10 +201,16 @@ function agyReadOnlySettings(tools) {
 	});
 }
 
+// 補助的なコマンド抑止ルール。主防御は OS サンドボックス境界および事後検証（.git・全 refs・保護対象パス）。
 const agySandboxDeniedCommands = [
 	"command(git push)",
 	"command(git commit)",
 	"command(git config)",
+	"command(git branch)",
+	"command(git switch)",
+	"command(git checkout)",
+	"command(git reset)",
+	"command(git update-ref)",
 	"command(gh)",
 ];
 
@@ -212,6 +218,11 @@ const claudeSandboxDeniedCommands = [
 	"Bash(git push*)",
 	"Bash(git commit*)",
 	"Bash(git config*)",
+	"Bash(git branch*)",
+	"Bash(git switch*)",
+	"Bash(git checkout*)",
+	"Bash(git reset*)",
+	"Bash(git update-ref*)",
 	"Bash(gh *)",
 ];
 
@@ -291,6 +302,7 @@ function claudeWritableSettings(
 				autoAllowBashIfSandboxed: true,
 				allowUnsandboxedCommands: false,
 				network: { allowedDomains: [] },
+				filesystem: { denyWrite: patterns },
 			},
 			permissions: {
 				deny: [
@@ -350,7 +362,7 @@ function config(workflow, role, env, cwd, tier: ModelTier | null = null) {
 	};
 }
 const secretEnvPattern =
-	/(?:^|_)(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL)(?:$|_)/i;
+	/(?:TOKEN|SECRET|API_?KEY|PRIVATE_?KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH(?:_|$))/i;
 const explicitSecretEnvKeys = new Set([
 	"GH_TOKEN",
 	"GITHUB_TOKEN",
@@ -821,13 +833,23 @@ export class AgentClient {
 		role?: string,
 		{ allowSandboxCommands = false }: { allowSandboxCommands?: boolean } = {},
 	) {
+		const envKeyPrefix = `MDW_${this.workflow.toUpperCase()}${role ? `_${role.toUpperCase()}` : ""}`;
 		if (settings?.provider === "codex") {
-			const envKey = `MDW_${this.workflow.toUpperCase()}${role ? `_${role.toUpperCase()}` : ""}_PROVIDER`;
+			const envKey = `${envKeyPrefix}_PROVIDER`;
 			const reason = allowSandboxCommands
 				? "保護対象パスへの書き込み禁止をプロバイダー側で指定できないため"
 				: "シェル実行を禁止できないため";
 			throw new Error(
 				`書き込みを伴う構造化実行では${reason} codex は使用できません。${envKey} に agy または claude を指定してください。`,
+			);
+		}
+		if (
+			allowSandboxCommands &&
+			settings?.provider === "claude" &&
+			settings?.billing === "api"
+		) {
+			throw new Error(
+				`サンドボックス内コマンド実行を許可する工程では ANTHROPIC_API_KEY のシェル露出を防ぐため claude の api 課金は使用できません。${envKeyPrefix}_BILLING=subscription または ${envKeyPrefix}_PROVIDER=agy を指定してください。`,
 			);
 		}
 	}

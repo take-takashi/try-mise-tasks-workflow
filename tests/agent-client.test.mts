@@ -8,6 +8,7 @@ import {
 	childEnvironment,
 	maxTimeoutSeconds,
 	resolveTimeoutRole,
+	stripSecretEnvironment,
 	timeoutSeconds,
 } from "../.mise/tasks/mdw/_lib/agent-client.mts";
 
@@ -574,6 +575,44 @@ test("allowSandboxCommands 指定時にサンドボックス内コマンド許�
 		/保護対象パスへの書き込み禁止をプロバイダー側で指定できないため codex は使用できません。MDW_AUTO_IMPLEMENT_PROVIDER/,
 	);
 
+	const claudeApiClient = new AgentClient({
+		cwd: root,
+		workflow: "auto",
+		environment: {
+			PATH: root,
+			MDW_AUTO_IMPLEMENT_PROVIDER: "claude",
+			MDW_AUTO_IMPLEMENT_BILLING: "api",
+			MDW_ANTHROPIC_API_KEY: "sk-claude-api",
+		},
+		run: async () => {
+			throw new Error("claude api は起動されないはず");
+		},
+	});
+	await assert.rejects(
+		claudeApiClient.runWritableStructured(
+			claudeApiClient.config("implement"),
+			"implement prompt",
+			{ type: "object" },
+			{ allowSandboxCommands: true, role: "implement" },
+		),
+		/ANTHROPIC_API_KEY のシェル露出を防ぐため claude の api 課金は使用できません。MDW_AUTO_IMPLEMENT_BILLING=subscription/,
+	);
+
+	const stripped = stripSecretEnvironment({
+		PATH: root,
+		NORMAL_VAR: "keep-me",
+		GH_TOKEN: "ghp-secret",
+		MY_PRIVATE_KEY: "priv",
+		DB_PASSPHRASE: "pass",
+		ACCESS_TOKENS: "toks",
+		SERVICE_AUTH: "auth",
+		APIKEY_VALUE: "key",
+	});
+	assert.deepEqual(stripped, {
+		PATH: root,
+		NORMAL_VAR: "keep-me",
+	});
+
 	const apiEnv = childEnvironment(
 		"claude",
 		"api",
@@ -658,12 +697,20 @@ test("allowSandboxCommands 指定時にサンドボックス内コマンド許�
 			);
 			assert.equal(args[args.indexOf("--setting-sources") + 1], "");
 			const claudeSettings = JSON.parse(args[args.indexOf("--settings") + 1]);
-			assert.deepEqual(claudeSettings.sandbox, {
-				enabled: true,
-				autoAllowBashIfSandboxed: true,
-				allowUnsandboxedCommands: false,
-				network: { allowedDomains: [] },
-			});
+			assert.equal(claudeSettings.sandbox.enabled, true);
+			assert.equal(claudeSettings.sandbox.autoAllowBashIfSandboxed, true);
+			assert.equal(claudeSettings.sandbox.allowUnsandboxedCommands, false);
+			assert.deepEqual(claudeSettings.sandbox.network, { allowedDomains: [] });
+			assert.ok(Array.isArray(claudeSettings.sandbox.filesystem?.denyWrite));
+			assert.ok(
+				claudeSettings.sandbox.filesystem.denyWrite.includes(".git/**"),
+			);
+			assert.ok(
+				claudeSettings.sandbox.filesystem.denyWrite.includes(".github/**"),
+			);
+			assert.ok(
+				claudeSettings.sandbox.filesystem.denyWrite.includes(".mdw/**"),
+			);
 			assert.ok(!claudeSettings.permissions.deny.includes("Bash(*)"));
 			assert.ok(claudeSettings.permissions.deny.includes("WebFetch(*)"));
 			assert.ok(claudeSettings.permissions.deny.includes("WebSearch(*)"));
