@@ -12,6 +12,7 @@ import { verifyOpenPullRequest } from "../_lib/github-pr.mts";
 import {
 	assertNoIgnoredFileChanges,
 	buildFixPrompt,
+	buildWritableDenyPaths,
 	commitAndPushFixes,
 	fixPlanSchema,
 	listWorkingTreeChanges,
@@ -20,6 +21,7 @@ import {
 	resolveLinkedIssueNumber,
 	resolveMaxIterations,
 	resolveVerifyCommand,
+	rollbackWorkingTree,
 	runVerificationCommand,
 	snapshotIgnoredFiles,
 	tryEscalateToWait,
@@ -27,7 +29,6 @@ import {
 	validateFixPlan,
 	validateFixPrompt,
 	verifyLocalWorktreeMatchesPr,
-	writableDenyPaths,
 } from "../_lib/review-fix.mts";
 import { fetchReviewThreads } from "../_lib/review-threads.mts";
 
@@ -144,20 +145,23 @@ export async function run({
 	let partialFailure = false;
 
 	for (let step = 1; step <= maxIterations; step++) {
+		let rollbackOnFailure = false;
+		let ignoredBefore: Map<string, string> | null = null;
 		try {
-			// AI 実行前に .gitignore 対象ファイルの状態を記録し、対象スレッドのファイルだけに書き込みを許可して実行する。
-			const ignoredBefore = await snapshotIgnoredFiles(worktree.root, { env });
-			const targetWritePaths = [
-				...new Set(fixableThreads.map((thread) => thread.path).filter(Boolean)),
-			];
+			// AI 実行前に .gitignore 対象ファイルと実在する保護対象を収集し、保護対象を除いたリポジトリ全体への書き込みを許可して実行する。
+			ignoredBefore = await snapshotIgnoredFiles(worktree.root, { env });
+			const denyWritePaths = buildWritableDenyPaths(worktree.root, {
+				ignoredBefore,
+			});
 			const prompt = buildFixPrompt(target, fixableThreads);
+			rollbackOnFailure = true;
 			const { data } = await agent.runWritableStructured(
 				settings,
 				prompt,
 				fixPlanSchema,
 				{
-					allowWritePaths: targetWritePaths,
-					denyWritePaths: writableDenyPaths,
+					allowWritePaths: [worktree.root],
+					denyWritePaths,
 					role: "fix",
 				},
 			);
@@ -182,7 +186,7 @@ export async function run({
 				);
 			}
 
-			// 修正がある場合は検証コマンド実行前に変更パスの許可範囲と欠落を確認し、検証・コミット・プッシュを行う。
+			// 修正がある場合は検証コマンド実行前に変更パスの保護境界を確認し、検証・コミット・プッシュを行う。
 			let verification = {
 				skipped: true,
 				ok: true,
@@ -192,36 +196,39 @@ export async function run({
 			let commitSha = null;
 			let stagedPaths = [];
 			if (fixedItems.length > 0) {
-				const fixedIds = new Set(fixedItems.map((item) => item.thread_id));
-				const allowedPaths = new Set(
-					fixableThreads
-						.filter((thread) => fixedIds.has(thread.id))
-						.map((thread) => thread.path)
-						.filter(Boolean),
-				);
-				const validated = validateChangedPaths(
-					changes,
-					allowedPaths,
-					worktree.root,
-				);
+				const validated = validateChangedPaths(changes, worktree.root);
 				stagedPaths = validated.paths;
+				// AI による編集と変更パスの検証が完了したため、これ以降の検証失敗時は人間が引き継げるよう差分を保持する。
+				rollbackOnFailure = false;
 				if (verifyCommand && validated.touchesVerificationCode) {
-					throw new Error(
+					const failure = new Error(
 						"テスト・タスク・設定ファイルが変更されたため、自動検証を実行せず中断しました。人間が確認して検証してください。",
-					);
+					) as Error & { failureReason?: string };
+					failure.failureReason = "touches_verification_code";
+					throw failure;
 				}
-				verification = await runVerificationCommand(verifyCommand, {
-					cwd: worktree.root,
-					env,
-				});
+				try {
+					verification = await runVerificationCommand(verifyCommand, {
+						cwd: worktree.root,
+						env,
+					});
+				} catch (verifyError) {
+					const failure = verifyError as Error & { failureReason?: string };
+					failure.failureReason = "verify_failed";
+					throw failure;
+				}
 				if (!verification.ok) {
 					const failure = new Error(
 						`検証コマンドが終了コード ${verification.code} で失敗したため、コミット・プッシュ・resolve を中断しました。`,
-					) as Error & { verificationOutputExcerpt?: string };
+					) as Error & {
+						failureReason?: string;
+						verificationOutputExcerpt?: string;
+					};
+					failure.failureReason = "verify_failed";
 					failure.verificationOutputExcerpt = verification.output_excerpt;
 					throw failure;
 				}
-				// 検証に通過した許可対象パスだけをステージ・コミットし、対象 PR ブランチへプッシュする。
+				// 検証に通過した変更パスだけをステージ・コミットし、対象 PR ブランチへプッシュする。
 				commitSha = await commitAndPushFixes({
 					cwd: worktree.root,
 					headRef: target.headRef,
@@ -229,6 +236,8 @@ export async function run({
 					paths: stagedPaths,
 					env,
 				});
+			} else {
+				rollbackOnFailure = false;
 			}
 
 			// プッシュ完了後に、各スレッドへ個別に返信＆resolve を実行し、部分失敗時も状態を保持する。
@@ -272,11 +281,29 @@ export async function run({
 				await verifyLocalWorktreeMatchesPr(target, { cwd: worktree.root, env });
 			}
 		} catch (error) {
+			// AI 実行中の途中失敗・不正変更は作業ツリーを自動ロールバックし、検証失敗時は人間が引き継げるよう差分を残す。
+			let rolledBack = false;
+			let rollbackError: string | undefined;
+			if (rollbackOnFailure) {
+				try {
+					await rollbackWorkingTree(worktree.root, { ignoredBefore, env });
+					rolledBack = true;
+				} catch (rbError) {
+					rollbackError = rbError.message;
+					console.error(
+						`警告: 作業ツリーの自動ロールバックに失敗しました: ${rbError.message}`,
+					);
+				}
+			}
 			// 反復途中の失敗は一律 mdw:wait を付与し、完了済み反復や未プッシュ SHA を保持した結果を返す。
 			const waitLabel = await tryEscalateToWait(target, linkedIssue, { env });
+			const failureReason = error?.failureReason;
 			return {
 				pr: target.url,
 				status: "failed",
+				...(failureReason ? { failure_reason: failureReason } : {}),
+				rolled_back: rolledBack,
+				...(rollbackError ? { rollback_error: rollbackError } : {}),
 				error: error.message,
 				failed_iteration: step,
 				unpushed_commit_sha: error?.unpushedCommitSha ?? null,
