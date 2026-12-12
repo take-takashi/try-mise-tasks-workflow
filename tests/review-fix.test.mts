@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+	assertNoIgnoredFileChanges,
 	buildFixPrompt,
 	buildWritableDenyPaths,
 	isProtectedPath,
@@ -1626,6 +1627,27 @@ test("validateChangedPaths と rollbackWorkingTree の単体動作を検証す�
 	await assert.rejects(
 		rollbackWorkingTree(dir, { ignoredBefore }),
 		/\.cache\/existing\.bin/,
+	);
+
+	// 既存の .gitignore 対象ディレクトリ配下の追加・改ざん・削除も snapshotIgnoredFiles / assertNoIgnoredFileChanges で検知する。
+	fs.mkdirSync(path.join(dir, "dist/nested"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "dist/nested/keep.js"), "keep\n");
+	const dirSnapshotBefore = await snapshotIgnoredFiles(dir);
+	fs.writeFileSync(path.join(dir, "dist/nested/added.js"), "added\n");
+	await assert.rejects(
+		assertNoIgnoredFileChanges(dirSnapshotBefore, dir),
+		/dist\/nested\/added\.js/,
+	);
+	fs.unlinkSync(path.join(dir, "dist/nested/added.js"));
+	fs.writeFileSync(path.join(dir, "dist/nested/keep.js"), "tampered\n");
+	await assert.rejects(
+		assertNoIgnoredFileChanges(dirSnapshotBefore, dir),
+		/dist\/nested\/keep\.js/,
+	);
+	fs.unlinkSync(path.join(dir, "dist/nested/keep.js"));
+	await assert.rejects(
+		assertNoIgnoredFileChanges(dirSnapshotBefore, dir),
+		/dist\/nested\/keep\.js/,
 	);
 });
 

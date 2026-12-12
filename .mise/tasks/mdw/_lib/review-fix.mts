@@ -557,6 +557,60 @@ export async function listWorkingTreeChanges(
 	return { entries, paths: [...seen] };
 }
 
+const maxIgnoredSnapshotEntries = 10000;
+
+function snapshotIgnoredEntry(
+	snapshot: Map<string, string>,
+	cwd: string,
+	filePath: string,
+	budget: { remaining: number },
+) {
+	if (budget.remaining <= 0) {
+		throw new Error(
+			`Git 除外対象ファイルのスナップショット上限（${maxIgnoredSnapshotEntries}件）を超えました。`,
+		);
+	}
+	budget.remaining--;
+	const absolute = path.join(cwd, filePath);
+	try {
+		const stat = fs.lstatSync(absolute);
+		if (stat.isSymbolicLink()) {
+			let linkTarget = "";
+			try {
+				linkTarget = fs.readlinkSync(absolute);
+			} catch {}
+			snapshot.set(filePath, `L:${stat.size}:${stat.mtimeMs}:${linkTarget}`);
+		} else if (stat.isDirectory()) {
+			snapshot.set(filePath, `D:${stat.ino}:${stat.mtimeMs}`);
+			const normalizedDir = filePath.replace(/\/+$/, "");
+			const children = fs.readdirSync(absolute).sort();
+			for (const child of children) {
+				snapshotIgnoredEntry(
+					snapshot,
+					cwd,
+					`${normalizedDir}/${child}`,
+					budget,
+				);
+			}
+		} else if (stat.isFile()) {
+			let digest = "";
+			if (stat.size <= 1024 * 1024) {
+				try {
+					digest = `:${crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex")}`;
+				} catch {}
+			}
+			snapshot.set(
+				filePath,
+				`F:${stat.size}:${stat.mtimeMs}:${stat.ino}${digest}`,
+			);
+		} else {
+			snapshot.set(filePath, `O:${stat.size}:${stat.mtimeMs}`);
+		}
+	} catch {
+		snapshot.set(filePath, "missing");
+	}
+}
+
 export async function snapshotIgnoredFiles(
 	cwd: string,
 	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
@@ -572,6 +626,7 @@ export async function snapshotIgnoredFiles(
 	if (!raw) return snapshot;
 	const tokens = raw.split("\0");
 	if (tokens[tokens.length - 1] === "") tokens.pop();
+	const budget = { remaining: maxIgnoredSnapshotEntries };
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index];
 		if (token.length < 4 || token[2] !== " ") continue;
@@ -587,34 +642,7 @@ export async function snapshotIgnoredFiles(
 			continue;
 		}
 		if (status !== "!!") continue;
-		const absolute = path.join(cwd, filePath);
-		try {
-			const stat = fs.lstatSync(absolute);
-			if (stat.isSymbolicLink()) {
-				let linkTarget = "";
-				try {
-					linkTarget = fs.readlinkSync(absolute);
-				} catch {}
-				snapshot.set(filePath, `L:${stat.size}:${stat.mtimeMs}:${linkTarget}`);
-			} else if (stat.isDirectory()) {
-				snapshot.set(filePath, `D:${stat.ino}`);
-			} else if (stat.isFile()) {
-				let digest = "";
-				if (stat.size <= 1024 * 1024) {
-					try {
-						digest = `:${crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex")}`;
-					} catch {}
-				}
-				snapshot.set(
-					filePath,
-					`F:${stat.size}:${stat.mtimeMs}:${stat.ino}${digest}`,
-				);
-			} else {
-				snapshot.set(filePath, `O:${stat.size}:${stat.mtimeMs}`);
-			}
-		} catch {
-			snapshot.set(filePath, "missing");
-		}
+		snapshotIgnoredEntry(snapshot, cwd, filePath, budget);
 	}
 	return snapshot;
 }
