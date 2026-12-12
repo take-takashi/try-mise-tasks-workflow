@@ -111,9 +111,12 @@ Judge は `.reviews/judged.json` に指摘の採否と根拠を保存します�
 
 ```sh
 mise run mdw:worktree:new --branch feat/example-change
+mise run mdw:worktree:new --branch feat/example-change --no-setup
 ```
 
 自然文の作業内容を渡す形式もありますが、その場合はブランチ名を生成するために別の AI CLI を呼び出します。既にブランチ名が決まっている場合は、`--branch` を使ってください。
+
+`.mdw/models.env` や `mise.toml` の `[env]`・環境変数に `MDW_WORKTREE_SETUP_CMD`（例: `pnpm install --frozen-lockfile` や `uv sync`）を設定すると、`mdw:worktree:new`（および `mdw:start` / `mdw:auto:run`）で worktree 作成直後に新しい worktree を `cwd` として自動実行されます。一時的にスキップしたい場合は `--no-setup` を指定してください。タイムアウトには `MDW_WORKTREE_TIMEOUT_SECONDS`（既定 300 秒）が使われ、セットアップに失敗した場合はデバッグやリカバリーのために作成した worktree を残したままエラー終了します。
 
 マージ後は、対象 worktree の外にある親のチェックアウトから整理します。
 
@@ -122,7 +125,7 @@ mise run mdw:worktree:cleanup /絶対パス/.worktree/feat-example-change
 mise run mdw:worktree:cleanup --clean-reviews /絶対パス/.worktree/feat-example-change
 ```
 
-未マージや未コミットの変更がある場合は、worktree を残してください。未コミット・未追跡・無視対象ファイルが残っている場合は種別ごとのパス一覧を表示して停止します。`.reviews/` や `node_modules/` などの生成物をマージ済み確認後に掃除したい場合は、`--clean-reviews`・`--clean-ignored <paths>`・環境変数 `MDW_WORKTREE_CLEANUP_IGNORED` で明示指定できます（`--dry-run` で事前確認も可能です）。クリーンアップタスク自体はコミット、プッシュ、PR の作成、マージを行いません。
+未マージや未コミットの変更がある場合は、worktree を残してください。未コミット・未追跡・無視対象ファイルが残っている場合は種別ごとのパス一覧を表示して停止します。`.reviews/` や `node_modules/` などの生成物をマージ済み確認後に掃除したい場合は、`--clean-reviews`・`--clean-ignored <paths>`・環境変数 `MDW_WORKTREE_CLEANUP_IGNORED` で明示指定できます（`--dry-run` で事前確認も可能です）。`MDW_WORKTREE_SETUP_CMD` で作成した依存ディレクトリ（`node_modules/` など）も `MDW_WORKTREE_CLEANUP_IGNORED` と併用して整理できます。クリーンアップタスク自体はコミット、プッシュ、PR の作成、マージを行いません。
 
 ## 別のプロジェクトへ導入する
 

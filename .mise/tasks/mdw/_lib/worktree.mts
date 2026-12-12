@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { AgentClient } from "./agent-client.mts";
+import { AgentClient, timeoutSeconds } from "./agent-client.mts";
+import { runCommand } from "./command.mts";
 import { ensureIgnoredDirectory } from "./ignored-dir.mts";
 
 const branchPattern =
@@ -221,6 +222,81 @@ export function addWorktree(root, { branch, target }, base) {
 		cwd: root,
 	});
 	return { branch, path: target, base_commit: base };
+}
+
+export function resolveWorktreeSetupCommand(
+	env: NodeJS.ProcessEnv = process.env,
+): string | null {
+	const raw = env.MDW_WORKTREE_SETUP_CMD;
+	if (typeof raw !== "string") return null;
+	if (raw.includes("\0")) {
+		throw new Error("MDW_WORKTREE_SETUP_CMD に NUL 文字は使用できません。");
+	}
+	const trimmed = raw.trim();
+	return trimmed ? trimmed : null;
+}
+
+export function summarizeSetupOutput(
+	stdout: Buffer,
+	stderr: Buffer,
+	maxChars = 500,
+): string {
+	const combined = [stderr.toString("utf8"), stdout.toString("utf8")]
+		.map((part) => part.trim())
+		.filter(Boolean)
+		.join("\n");
+	if (!combined) return "";
+	return combined.length > maxChars
+		? `…${combined.slice(combined.length - maxChars)}`
+		: combined;
+}
+
+export async function runWorktreeSetup(
+	target: string,
+	setupCommand: string | null,
+	{
+		skip = false,
+		env = process.env,
+	}: { skip?: boolean; env?: NodeJS.ProcessEnv } = {},
+) {
+	if (setupCommand === null) {
+		return { executed: false, skipped: false, command: null };
+	}
+	if (skip) {
+		return { executed: false, skipped: true, command: setupCommand };
+	}
+	const timeout = timeoutSeconds("worktree", env);
+	let result: {
+		stdout: Buffer;
+		stderr: Buffer;
+		code: number | null;
+		signal: NodeJS.Signals | null;
+	};
+	try {
+		result = (await runCommand(["sh", "-c", setupCommand], {
+			cwd: target,
+			env,
+			timeout,
+			allowNonZero: true,
+		})) as {
+			stdout: Buffer;
+			stderr: Buffer;
+			code: number | null;
+			signal: NodeJS.Signals | null;
+		};
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(
+			`worktree の依存セットアップ（MDW_WORKTREE_SETUP_CMD）に失敗しました（worktree: ${target}）: ${message}`,
+		);
+	}
+	if (result.code !== 0) {
+		const excerpt = summarizeSetupOutput(result.stdout, result.stderr);
+		throw new Error(
+			`worktree の依存セットアップ（MDW_WORKTREE_SETUP_CMD）が終了コード ${result.code ?? result.signal} で失敗しました（worktree: ${target}）${excerpt ? `\n${excerpt}` : ""}`,
+		);
+	}
+	return { executed: true, skipped: false, command: setupCommand };
 }
 
 function exactDiff(
