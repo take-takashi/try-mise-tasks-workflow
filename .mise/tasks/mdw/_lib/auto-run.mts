@@ -16,11 +16,11 @@ import {
 import { readOriginGithubRepo } from "./pr.mts";
 import {
 	assertNoIgnoredFileChanges,
-	isProtectedPath,
 	isVerificationExecutablePath,
 	listWorkingTreeChanges,
 	runVerificationCommand,
 	snapshotIgnoredFiles,
+	validateChangedPaths,
 	writableDenyPaths,
 } from "./review-fix.mts";
 import { fetchReviewThreads } from "./review-threads.mts";
@@ -270,50 +270,6 @@ export function validateImplementResult(data: unknown) {
 	};
 }
 
-function assertPathWithinWorkspace(realRoot: string, filePath: string) {
-	const resolved = path.resolve(realRoot, filePath);
-	const rel = path.relative(realRoot, resolved);
-	if (
-		!rel ||
-		rel === ".." ||
-		rel.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(rel)
-	) {
-		throw new Error(
-			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
-		);
-	}
-	const segments = filePath.split("/");
-	let current = realRoot;
-	let nearestExisting = realRoot;
-	for (const segment of segments) {
-		current = path.join(current, segment);
-		try {
-			const stats = fs.lstatSync(current);
-			if (stats.isSymbolicLink()) {
-				throw new Error(
-					`シンボリックリンク（${filePath}）の変更・作成は許可されていません。`,
-				);
-			}
-			nearestExisting = current;
-		} catch (error) {
-			if (error?.code === "ENOENT") break;
-			throw error;
-		}
-	}
-	const realExisting = fs.realpathSync(nearestExisting);
-	const realRel = path.relative(realRoot, realExisting);
-	if (
-		realRel === ".." ||
-		realRel.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(realRel)
-	) {
-		throw new Error(
-			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
-		);
-	}
-}
-
 export function validateImplementedPaths(
 	changes: {
 		entries: Array<{
@@ -329,28 +285,7 @@ export function validateImplementedPaths(
 			"AI が実装完了と報告しましたが、作業ツリーに変更がありません。",
 		);
 	}
-	const realRoot = fs.realpathSync(cwd);
-	const paths: string[] = [];
-	const seen = new Set<string>();
-
-	for (const entry of changes.entries) {
-		const involved = entry.originalPath
-			? [entry.path, entry.originalPath]
-			: [entry.path];
-		for (const filePath of involved) {
-			if (isProtectedPath(filePath)) {
-				throw new Error(
-					`保護対象ファイル（${filePath}）の変更は許可されていません。`,
-				);
-			}
-			assertPathWithinWorkspace(realRoot, filePath);
-			if (!seen.has(filePath)) {
-				seen.add(filePath);
-				paths.push(filePath);
-			}
-		}
-	}
-
+	const { paths } = validateChangedPaths(changes, cwd);
 	return { paths };
 }
 
@@ -764,7 +699,7 @@ export async function runFixLoopStage({
 		if (fixResult.status !== "completed") {
 			return {
 				ok: false,
-				reason: fixResult.status,
+				reason: fixResult.failure_reason ?? fixResult.status,
 				error:
 					fixResult.error ||
 					`mdw:review:fix が ${fixResult.status} で停止しました（残存スレッド: ${fixResult.remaining_threads} 件）。`,

@@ -539,50 +539,192 @@ export async function assertNoIgnoredFileChanges(
 	}
 }
 
-export function validateChangedPaths(changes, allowedPaths, cwd) {
-	const validated = [];
-	const seen = new Set();
-	for (const entry of changes.entries) {
-		if (entry.status === "??") {
-			throw new Error(
-				`新規ファイルの追加（${entry.path}）は自動修正では許可されていません。`,
-			);
+export function assertPathWithinWorkspace(realRoot: string, filePath: string) {
+	const resolved = path.resolve(realRoot, filePath);
+	const rel = path.relative(realRoot, resolved);
+	if (
+		!rel ||
+		rel === ".." ||
+		rel.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(rel)
+	) {
+		throw new Error(
+			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
+		);
+	}
+	const segments = filePath.split("/");
+	let current = realRoot;
+	let nearestExisting = realRoot;
+	for (const segment of segments) {
+		current = path.join(current, segment);
+		try {
+			const stats = fs.lstatSync(current);
+			if (stats.isSymbolicLink()) {
+				throw new Error(
+					`シンボリックリンク（${filePath}）の変更・作成は許可されていません。`,
+				);
+			}
+			nearestExisting = current;
+		} catch (error) {
+			if (error?.code === "ENOENT") break;
+			throw error;
 		}
+	}
+	const realExisting = fs.realpathSync(nearestExisting);
+	const realRel = path.relative(realRoot, realExisting);
+	if (
+		realRel === ".." ||
+		realRel.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(realRel)
+	) {
+		throw new Error(
+			`ワークスペース外のパス（${filePath}）の変更は許可されていません。`,
+		);
+	}
+}
+
+function isSafeIgnoredCleanupPath(realRoot: string, filePath: string) {
+	if (
+		typeof filePath !== "string" ||
+		!filePath ||
+		filePath.startsWith("/") ||
+		filePath.includes("\\") ||
+		hasControlChar(filePath)
+	) {
+		return false;
+	}
+	const segments = filePath.split("/");
+	if (
+		segments.some(
+			(part) =>
+				!part || part === "." || part === ".." || part.toLowerCase() === ".git",
+		)
+	) {
+		return false;
+	}
+	let current = realRoot;
+	for (const segment of segments.slice(0, -1)) {
+		current = path.join(current, segment);
+		try {
+			const stats = fs.lstatSync(current);
+			if (stats.isSymbolicLink() || !stats.isDirectory()) return false;
+		} catch {
+			return false;
+		}
+	}
+	try {
+		const realParent = fs.realpathSync(current);
+		const parentRel = path.relative(realRoot, realParent);
+		if (
+			parentRel === ".." ||
+			parentRel.startsWith(`..${path.sep}`) ||
+			path.isAbsolute(parentRel)
+		) {
+			return false;
+		}
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+function pruneEmptyParentDirs(realRoot: string, startDir: string) {
+	let current = startDir;
+	while (current !== realRoot) {
+		const rel = path.relative(realRoot, current);
+		if (
+			!rel ||
+			rel === ".." ||
+			rel.startsWith(`..${path.sep}`) ||
+			path.isAbsolute(rel)
+		) {
+			break;
+		}
+		try {
+			const stats = fs.lstatSync(current);
+			if (stats.isSymbolicLink() || !stats.isDirectory()) break;
+			fs.rmdirSync(current);
+		} catch {
+			break;
+		}
+		current = path.dirname(current);
+	}
+}
+
+export async function rollbackWorkingTree(
+	cwd: string,
+	{
+		ignoredBefore = null,
+		env = process.env,
+	}: {
+		ignoredBefore?: Map<string, string> | null;
+		env?: NodeJS.ProcessEnv;
+	} = {},
+) {
+	await runGit(["clean", "-fd"], {
+		cwd,
+		env,
+		stripSecrets: true,
+	});
+	await runGit(["reset", "--hard", "HEAD"], {
+		cwd,
+		env,
+		stripSecrets: true,
+	});
+	await runGit(["clean", "-fd"], {
+		cwd,
+		env,
+		stripSecrets: true,
+	});
+	if (ignoredBefore) {
+		const ignoredAfter = await snapshotIgnoredFiles(cwd, { env });
+		const realRoot = fs.realpathSync(cwd);
+		for (const filePath of ignoredAfter.keys()) {
+			if (ignoredBefore.has(filePath)) continue;
+			if (!isSafeIgnoredCleanupPath(realRoot, filePath)) continue;
+			const absolute = path.join(realRoot, filePath);
+			try {
+				const stats = fs.lstatSync(absolute);
+				if (stats.isFile() || stats.isSymbolicLink()) {
+					fs.unlinkSync(absolute);
+					pruneEmptyParentDirs(realRoot, path.dirname(absolute));
+				}
+			} catch (error) {
+				if (error?.code !== "ENOENT") throw error;
+			}
+		}
+	}
+}
+
+export function validateChangedPaths(
+	changes: {
+		entries: Array<{
+			status: string;
+			path: string;
+			originalPath?: string | null;
+		}>;
+	},
+	cwd: string,
+) {
+	const realRoot = fs.realpathSync(cwd);
+	const validated: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of changes.entries) {
 		const involved = entry.originalPath
 			? [entry.path, entry.originalPath]
 			: [entry.path];
 		for (const filePath of involved) {
 			if (isProtectedPath(filePath)) {
 				throw new Error(
-					`保護対象ファイル（${filePath}）の変更は自動修正では許可されていません。`,
+					`保護対象ファイル（${filePath}）の変更は許可されていません。`,
 				);
 			}
-			if (!allowedPaths.has(filePath)) {
-				throw new Error(
-					`対象スレッド外のファイル（${filePath}）が変更されたため中断しました。`,
-				);
-			}
-			const absolute = path.join(cwd, filePath);
-			try {
-				if (fs.lstatSync(absolute).isSymbolicLink()) {
-					throw new Error(
-						`シンボリックリンク（${filePath}）の変更は自動修正では許可されていません。`,
-					);
-				}
-			} catch (error) {
-				if (error?.code !== "ENOENT") throw error;
-			}
+			assertPathWithinWorkspace(realRoot, filePath);
 			if (!seen.has(filePath)) {
 				seen.add(filePath);
 				validated.push(filePath);
 			}
 		}
-	}
-	const missing = [...allowedPaths].filter((filePath) => !seen.has(filePath));
-	if (missing.length > 0) {
-		throw new Error(
-			`AI が修正済みと報告した対象ファイルに変更がありません: ${missing.join(", ")}`,
-		);
 	}
 	return {
 		paths: validated,

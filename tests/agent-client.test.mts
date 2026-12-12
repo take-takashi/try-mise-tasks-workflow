@@ -6,6 +6,7 @@ import test from "node:test";
 import {
 	AgentClient,
 	childEnvironment,
+	formatDeniedActions,
 	maxTimeoutSeconds,
 	resolveTimeoutRole,
 	stripSecretEnvironment,
@@ -420,7 +421,13 @@ test("agy の設定検証、エフォート・課金扱い、環境分離、stdi
 				JSON.stringify({
 					status: "SUCCESS",
 					response: "",
-					denied_actions: [{ action: "command", display_name: "Bash" }],
+					denied_actions: [
+						{
+							action: "command",
+							display_name: "Bash",
+							command: "git push origin main",
+						},
+					],
 				}),
 			),
 			stderr: Buffer.alloc(0),
@@ -428,7 +435,143 @@ test("agy の設定検証、エフォート・課金扱い、環境分離、stdi
 	});
 	await assert.rejects(
 		denied.runStructured(denied.config(), "prompt", { type: "object" }),
-		/ツール使用が拒否されたため、構造化出力を取得できませんでした/,
+		/ツール使用が拒否されたため、構造化出力を取得できませんでした（command \(Bash\): git push origin main）。/,
+	);
+});
+
+test("ツール使用拒否時に agy / claude の拒否詳細を整形し、本文や秘密は露出しない", async (t) => {
+	const root = executables(t);
+
+	// 単体検証: 各種フィールド・ネスト入力・本文秘匿・制御文字除去・上限省略。
+	assert.equal(formatDeniedActions([]), "");
+	assert.equal(
+		formatDeniedActions([
+			{
+				action: "write_file",
+				display_name: "Write",
+				path: "src/caller.ts",
+				reason: "outside allowlist",
+			},
+		]),
+		"write_file (Write): src/caller.ts (outside allowlist)",
+	);
+	assert.equal(
+		formatDeniedActions([
+			{
+				tool_name: "Edit",
+				tool_input: {
+					file_path: ".github/workflows/ci.yml",
+					old_string: "SECRET_OLD",
+					new_string: "SECRET_NEW",
+				},
+			},
+		]),
+		"Edit: .github/workflows/ci.yml",
+	);
+	assert.equal(
+		formatDeniedActions([
+			{
+				action: "write_file",
+				arguments: JSON.stringify({
+					Path: "src/types.ts",
+					Content: "TOP_SECRET_BODY",
+				}),
+			},
+		]),
+		"write_file: src/types.ts",
+	);
+	assert.equal(
+		formatDeniedActions(["write_file(\nsrc/a.ts\t)"]),
+		"write_file( src/a.ts )",
+	);
+	const many = formatDeniedActions([
+		{ action: "write_file", path: "a.ts" },
+		{ action: "write_file", path: "b.ts" },
+		{ action: "write_file", path: "c.ts" },
+		{ action: "write_file", path: "d.ts" },
+		{ action: "write_file", path: "e.ts" },
+		{ action: "write_file", path: "f.ts" },
+		{ action: "write_file", path: "g.ts" },
+	]);
+	assert.match(many, /a\.ts.*e\.ts 他 2 件$/);
+	assert.ok(!many.includes("f.ts"));
+
+	const fallback = formatDeniedActions([
+		{ custom_code: "POLICY_BLOCK", content: "MUST_NOT_LEAK" },
+	]);
+	assert.match(fallback, /POLICY_BLOCK/);
+	assert.ok(!fallback.includes("MUST_NOT_LEAK"));
+
+	// Claude の permission_denials でも拒否詳細がエラーに含まれること。
+	const claudeDenied = new AgentClient({
+		cwd: root,
+		workflow: "review",
+		environment: { PATH: root, MDW_REVIEW_FIX_PROVIDER: "claude" },
+		run: async () => ({
+			stdout: Buffer.from(
+				JSON.stringify({
+					is_error: true,
+					permission_denials: [
+						{
+							tool_name: "Write",
+							tool_input: {
+								file_path: ".env.local",
+								content: "SECRET_TOKEN=123",
+							},
+						},
+					],
+				}),
+			),
+			stderr: Buffer.alloc(0),
+		}),
+	});
+	await assert.rejects(
+		claudeDenied.runWritableStructured(
+			claudeDenied.config("fix"),
+			"fix prompt",
+			{ type: "object" },
+			{ role: "fix" },
+		),
+		(error: Error) => {
+			assert.match(
+				error.message,
+				/Claudeのツール使用が拒否されたため、構造化出力を取得できませんでした（Write: \.env\.local）。/,
+			);
+			assert.ok(!error.message.includes("SECRET_TOKEN"));
+			return true;
+		},
+	);
+
+	// agy の structured_output: null + denied_actions も拒否詳細を出力すること。
+	const agyNullDenied = new AgentClient({
+		cwd: root,
+		workflow: "review",
+		environment: { PATH: root, MDW_REVIEW_FIX_PROVIDER: "agy" },
+		run: async () => ({
+			stdout: Buffer.from(
+				JSON.stringify({
+					status: "SUCCESS",
+					structured_output: null,
+					denied_actions: [
+						{
+							action: "write_file",
+							display_name: "Write",
+							target: "mise.toml",
+						},
+					],
+				}),
+			),
+			stderr: Buffer.alloc(0),
+		}),
+	});
+	await assert.rejects(
+		agyNullDenied.runWritableStructured(
+			agyNullDenied.config("fix"),
+			"fix prompt",
+			{ type: "object" },
+			{ role: "fix" },
+		),
+		/agyのツール使用が拒否されたため、構造化出力を取得できませんでした（write_file \(Write\): mise\.toml）。/,
 	);
 });
 

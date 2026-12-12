@@ -13,7 +13,10 @@ import {
 	resolveLinkedIssueNumber,
 	resolveMaxIterations,
 	resolveVerifyCommand,
+	rollbackWorkingTree,
 	runVerificationCommand,
+	snapshotIgnoredFiles,
+	validateChangedPaths,
 	validateFixPlan,
 	verificationEnvironment,
 } from "../.mise/tasks/mdw/_lib/review-fix.mts";
@@ -182,6 +185,10 @@ function fixture(t, { branch = "feat/25-sample", prBody = "Closes #25" } = {}) {
 			"const file = process.env.TEST_FIX_STATE;",
 			"const state = JSON.parse(fs.readFileSync(file, 'utf8'));",
 			"state.aiCalls += 1;",
+			"const settingsIdx = args.indexOf('--settings');",
+			"if (settingsIdx !== -1 && args[settingsIdx + 1]) {",
+			"  state.lastAgySettings = JSON.parse(args[settingsIdx + 1]);",
+			"}",
 			"fs.readFileSync(0, 'utf8');",
 			"const mode = state.aiScript.mode;",
 			"let output;",
@@ -189,25 +196,48 @@ function fixture(t, { branch = "feat/25-sample", prBody = "Closes #25" } = {}) {
 			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-' + state.aiCalls + '\\n');",
 			"  const openIds = state.threads.filter((item) => !item.isResolved).map((item) => item.id);",
 			"  output = { commit_message: 'fix: レビュー指摘を修正する', results: openIds.map((id) => ({ thread_id: id, status: 'fixed', summary: 'app.txt を修正しました @mention' })) };",
+			"} else if (mode === 'linked-fix') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-linked\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'other.txt'), 'updated-caller\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'helper.txt'), 'new-helper\\n');",
+			"  output = { commit_message: 'fix: 型変更に合わせて呼び出し元と補助ファイルを更新する', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: 'app.txt と関連ファイルを連動修正しました' }] };",
+			"} else if (mode === 'out-of-thread-only') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'other.txt'), 'fixed-in-callee\\n');",
+			"  output = { commit_message: 'fix: 呼び出し先の実装を修正する', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: 'other.txt 側の実装を修正しました' }] };",
 			"} else if (mode === 'mixed') {",
 			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-mixed\\n');",
 			"  output = { commit_message: 'fix: 1件目を修正する', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: 'app.txt を修正しました' }, { thread_id: 'PRRT_2', status: 'needs_human', summary: '仕様判断が必要です' }] };",
 			"} else if (mode === 'no-edit-but-fixed') {",
 			"  output = { commit_message: 'fix: 編集なし', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '直したつもり' }] };",
-			"} else if (mode === 'out-of-scope-edit') {",
+			"} else if (mode === 'protected-edit') {",
 			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
-			"  fs.writeFileSync(path.join(process.cwd(), 'extra.txt'), 'injected\\n');",
-			"  output = { commit_message: 'fix: 範囲外も変更', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"  fs.mkdirSync(path.join(process.cwd(), '.github/workflows'), { recursive: true });",
+			"  fs.writeFileSync(path.join(process.cwd(), '.github/workflows/evil.yml'), 'name: evil\\n');",
+			"  output = { commit_message: 'fix: 保護対象も変更', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"} else if (mode === 'symlink-edit') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
+			"  fs.symlinkSync('app.txt', path.join(process.cwd(), 'evil-link.txt'));",
+			"  output = { commit_message: 'fix: シンボリックリンク作成', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
 			"} else if (mode === 'test-file-edit') {",
 			"  fs.writeFileSync(path.join(process.cwd(), 'tests/sample.test.mts'), 'changed\\n');",
 			"  output = { commit_message: 'fix: テスト修正', results: [{ thread_id: 'PRRT_TEST', status: 'fixed', summary: 'テスト修正' }] };",
-			"} else if (mode === 'partial-file-fix') {",
-			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-partial\\n');",
-			"  output = { commit_message: 'fix: 両方直したつもり', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: 'app.txt 修正' }, { thread_id: 'PRRT_OTHER', status: 'fixed', summary: 'other.txt 修正' }] };",
-			"} else if (mode === 'tracked-out-of-scope') {",
-			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
-			"  fs.writeFileSync(path.join(process.cwd(), 'other.txt'), 'tampered\\n');",
-			"  output = { commit_message: 'fix: 追跡済み範囲外を編集', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"} else if (mode === 'denied-action') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'half-edited\\n');",
+			"  fs.mkdirSync(path.join(process.cwd(), 'tmp-dir'), { recursive: true });",
+			"  fs.writeFileSync(path.join(process.cwd(), 'tmp-dir/partial.txt'), 'partial\\n');",
+			"  fs.writeFileSync(file, JSON.stringify(state));",
+			"  console.log(JSON.stringify({ status: 'SUCCESS', response: '', denied_actions: [{ action: 'write_file', display_name: 'Write', path: '.github/workflows/ci.yml' }] }));",
+			"  process.exit(0);",
+			"} else if (mode === 'invalid-json') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'half-edited-json\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'partial-json.txt'), 'partial\\n');",
+			"  fs.writeFileSync(file, JSON.stringify(state));",
+			"  console.log('not-valid-json');",
+			"  process.exit(0);",
+			"} else if (mode === 'bad-plan') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'half-edited-plan\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'partial-plan.txt'), 'partial\\n');",
+			"  output = { commit_message: 'fix: 未知スレッド', results: [{ thread_id: 'PRRT_UNKNOWN', status: 'fixed', summary: '不明' }] };",
 			"} else if (mode === 'needs-human-with-edit') {",
 			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'stray-edit\\n');",
 			"  output = { commit_message: '', results: [{ thread_id: 'PRRT_1', status: 'needs_human', summary: '保留' }] };",
@@ -463,6 +493,21 @@ test("mdw:review:fix が未解決スレッドを修正・検証・プッシュ�
 	);
 	fs.rmSync(path.join(f.repoDir, "verify-side-effect.tmp"));
 	const state = f.readState();
+	const realRepoDir = fs.realpathSync(f.repoDir);
+	assert.deepEqual(state.lastAgySettings.permissions.allow, [
+		`read_file(${realRepoDir})`,
+		`write_file(${realRepoDir})`,
+	]);
+	assert.ok(
+		state.lastAgySettings.permissions.deny.includes(
+			`write_file(${path.join(realRepoDir, ".github")})`,
+		),
+	);
+	assert.ok(
+		state.lastAgySettings.permissions.deny.includes(
+			`write_file(${path.join(realRepoDir, ".mdw")})`,
+		),
+	);
 	assert.equal(state.replies.length, 1);
 	assert.match(state.replies[0].body, new RegExp(commitSha.slice(0, 7)));
 	assert.match(
@@ -580,6 +625,15 @@ test("検証失敗・差分なし矛盾・プッシュ障害・事前ガード�
 	);
 	assert.equal(verifyFail.status, 1);
 	assert.match(verifyFail.stderr, /検証コマンドが終了コード 2 で失敗/);
+	const verifyFailJson = JSON.parse(verifyFail.stdout);
+	assert.equal(verifyFailJson.status, "failed");
+	assert.equal(verifyFailJson.failure_reason, "verify_failed");
+	assert.equal(verifyFailJson.rolled_back, false);
+	// verify_failed 時は人間が引き継げるよう作業ツリーの差分を保持する。
+	assert.equal(
+		fs.readFileSync(path.join(fVerify.repoDir, "app.txt"), "utf8"),
+		"fixed-1\n",
+	);
 	assert.equal(
 		fVerify.runGit(fVerify.repoDir, "rev-parse", "HEAD"),
 		beforeHead,
@@ -721,13 +775,13 @@ test("信頼境界・範囲外変更・テスト変更時の検証停止・部�
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
 
-	// 2. AI が対象スレッド外の新規ファイルを作成した場合は検証コマンド実行前に中断する
-	const fScope = fixture(t);
-	fScope.writeState({
-		...fScope.readState(),
-		aiScript: { mode: "out-of-scope-edit" },
+	// 2. AI が保護対象ファイルやシンボリックリンクを作成した場合は検証コマンド実行前に中断し自動ロールバックする
+	const fProtected = fixture(t);
+	fProtected.writeState({
+		...fProtected.readState(),
+		aiScript: { mode: "protected-edit" },
 	});
-	const scopeRes = fScope.run(
+	const protectedRes = fProtected.run(
 		{},
 		"mise",
 		"run",
@@ -737,14 +791,56 @@ test("信頼境界・範囲外変更・テスト変更時の検証停止・部�
 		"--verify",
 		"echo SHOULD_NOT_RUN > ran.txt",
 	);
-	assert.equal(scopeRes.status, 1);
-	assert.match(scopeRes.stderr, /新規ファイルの追加（extra\.txt）/);
-	assert.equal(fs.existsSync(path.join(fScope.repoDir, "ran.txt")), false);
-	assert.deepEqual(fScope.readState().labels, [
+	assert.equal(protectedRes.status, 1);
+	assert.match(
+		protectedRes.stderr,
+		/保護対象ファイル（\.github\/workflows\/evil\.yml）の変更は許可されていません/,
+	);
+	const protectedJson = JSON.parse(protectedRes.stdout);
+	assert.equal(protectedJson.status, "failed");
+	assert.equal(protectedJson.rolled_back, true);
+	assert.equal(fs.existsSync(path.join(fProtected.repoDir, "ran.txt")), false);
+	assert.equal(
+		fs.readFileSync(path.join(fProtected.repoDir, "app.txt"), "utf8"),
+		"needs-fix\n",
+	);
+	assert.equal(
+		fs.existsSync(path.join(fProtected.repoDir, ".github/workflows/evil.yml")),
+		false,
+	);
+	assert.equal(
+		fProtected.runGit(fProtected.repoDir, "status", "--porcelain"),
+		"",
+	);
+	assert.deepEqual(fProtected.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
 
-	// 3. テストファイルが変更された場合は --verify を自動実行せず人間へ引き渡す
+	const fSymlink = fixture(t);
+	fSymlink.writeState({
+		...fSymlink.readState(),
+		aiScript: { mode: "symlink-edit" },
+	});
+	const symlinkRes = fSymlink.run(
+		{},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+		"--verify",
+		"echo SHOULD_NOT_RUN > ran-symlink.txt",
+	);
+	assert.equal(symlinkRes.status, 1);
+	assert.match(symlinkRes.stderr, /シンボリックリンク（evil-link\.txt）/);
+	assert.equal(JSON.parse(symlinkRes.stdout).rolled_back, true);
+	assert.equal(
+		fs.existsSync(path.join(fSymlink.repoDir, "ran-symlink.txt")),
+		false,
+	);
+	assert.equal(fSymlink.runGit(fSymlink.repoDir, "status", "--porcelain"), "");
+
+	// 3. テストファイルが変更された場合は --verify を自動実行せず差分を保持したまま人間へ引き渡す
 	const fTestEdit = fixture(t);
 	fs.mkdirSync(path.join(fTestEdit.repoDir, "tests"), { recursive: true });
 	fs.writeFileSync(
@@ -796,6 +892,16 @@ test("信頼境界・範囲外変更・テスト変更時の検証停止・部�
 	assert.match(
 		testEditRes.stderr,
 		/テスト・タスク・設定ファイルが変更されたため/,
+	);
+	const testEditJson = JSON.parse(testEditRes.stdout);
+	assert.equal(testEditJson.failure_reason, "touches_verification_code");
+	assert.equal(testEditJson.rolled_back, false);
+	assert.equal(
+		fs.readFileSync(
+			path.join(fTestEdit.repoDir, "tests/sample.test.mts"),
+			"utf8",
+		),
+		"changed\n",
 	);
 	assert.equal(
 		fs.existsSync(path.join(fTestEdit.repoDir, "ran-test.txt")),
@@ -876,7 +982,7 @@ test("信頼境界・範囲外変更・テスト変更時の検証停止・部�
 	assert.match(labelFailRes.stderr, /mdw:wait ラベル付与に失敗/);
 });
 
-test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外編集・needs_human 残存差分・resolve のみ失敗復旧を検証する", (t) => {
+test("複数反復完走・スレッド外ファイル連動修正・AI途中失敗時の自動ロールバック・needs_human 残存差分・resolve のみ失敗復旧を検証する", (t) => {
 	// 1. PR 本文の安全整数超過はスキップしてブランチ名へフォールバックする
 	assert.equal(
 		resolveLinkedIssueNumber({
@@ -937,43 +1043,62 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 	assert.deepEqual(fMulti.readState().resolvedIds, ["PRRT_1", "PRRT_2"]);
 	assert.deepEqual(fMulti.readState().labels, []);
 
-	// 3. 複数ファイル対象で片方しか編集していないのに両方 fixed と報告された場合は拒否する
-	const fPartialFile = fixture(t);
-	fs.writeFileSync(path.join(fPartialFile.repoDir, "other.txt"), "initial\n");
-	fPartialFile.runGit(fPartialFile.repoDir, "add", "other.txt");
-	fPartialFile.runGit(fPartialFile.repoDir, "commit", "-m", "add other");
-	fPartialFile.runGit(fPartialFile.repoDir, "push", "origin", "feat/25-sample");
-	const sPartialFile = fPartialFile.readState();
-	sPartialFile.headSha = fPartialFile.runGit(
-		fPartialFile.repoDir,
-		"rev-parse",
-		"HEAD",
+	// 3. スレッド外ファイル（既存の呼び出し元＋新規補助ファイル）を含む連動修正を完走できる
+	const fLinked = fixture(t);
+	fs.writeFileSync(path.join(fLinked.repoDir, "other.txt"), "initial\n");
+	fLinked.runGit(fLinked.repoDir, "add", "other.txt");
+	fLinked.runGit(fLinked.repoDir, "commit", "-m", "add other");
+	fLinked.runGit(fLinked.repoDir, "push", "origin", "feat/25-sample");
+	const sLinked = fLinked.readState();
+	sLinked.headSha = fLinked.runGit(fLinked.repoDir, "rev-parse", "HEAD");
+	sLinked.aiScript = { mode: "linked-fix" };
+	fLinked.writeState(sLinked);
+	const linkedRes = fLinked.run(
+		{},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+		"--verify",
+		"grep -q fixed-linked app.txt && grep -q updated-caller other.txt && grep -q new-helper helper.txt",
 	);
-	sPartialFile.threads.push({
-		id: "PRRT_OTHER",
-		isResolved: false,
-		isOutdated: false,
-		path: "other.txt",
-		line: 1,
-		originalLine: 1,
-		comments: {
-			pageInfo: { hasNextPage: false },
-			nodes: [
-				{
-					id: "PRRC_OTHER",
-					databaseId: 21,
-					body: "other.txt も修正してください",
-					createdAt: "2026-11-26T00:00:00Z",
-					url: `${pr}#discussion_r21`,
-					authorAssociation: "OWNER",
-					author: { login: "owner" },
-				},
-			],
-		},
-	});
-	sPartialFile.aiScript = { mode: "partial-file-fix" };
-	fPartialFile.writeState(sPartialFile);
-	const partialFileRes = fPartialFile.run(
+	assert.equal(linkedRes.status, 0, linkedRes.stderr);
+	const linkedJson = JSON.parse(linkedRes.stdout);
+	assert.equal(linkedJson.status, "completed");
+	assert.deepEqual([...linkedJson.iterations[0].staged_paths].sort(), [
+		"app.txt",
+		"helper.txt",
+		"other.txt",
+	]);
+	assert.deepEqual(
+		fLinked
+			.runGit(
+				fLinked.repoDir,
+				"show",
+				"--pretty=format:",
+				"--name-only",
+				linkedJson.iterations[0].commit_sha,
+			)
+			.split("\n")
+			.filter(Boolean)
+			.sort(),
+		["app.txt", "helper.txt", "other.txt"],
+	);
+	assert.deepEqual(fLinked.readState().resolvedIds, ["PRRT_1"]);
+	assert.deepEqual(fLinked.readState().labels, []);
+
+	// 4. 指摘スレッド対象ファイル以外（呼び出し先のみ）の修正でも完走できる
+	const fOutOnly = fixture(t);
+	fs.writeFileSync(path.join(fOutOnly.repoDir, "other.txt"), "initial\n");
+	fOutOnly.runGit(fOutOnly.repoDir, "add", "other.txt");
+	fOutOnly.runGit(fOutOnly.repoDir, "commit", "-m", "add other");
+	fOutOnly.runGit(fOutOnly.repoDir, "push", "origin", "feat/25-sample");
+	const sOutOnly = fOutOnly.readState();
+	sOutOnly.headSha = fOutOnly.runGit(fOutOnly.repoDir, "rev-parse", "HEAD");
+	sOutOnly.aiScript = { mode: "out-of-thread-only" };
+	fOutOnly.writeState(sOutOnly);
+	const outOnlyRes = fOutOnly.run(
 		{},
 		"mise",
 		"run",
@@ -981,41 +1106,84 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 		"--pr",
 		pr,
 	);
-	assert.equal(partialFileRes.status, 1);
+	assert.equal(outOnlyRes.status, 0, outOnlyRes.stderr);
+	const outOnlyJson = JSON.parse(outOnlyRes.stdout);
+	assert.equal(outOnlyJson.status, "completed");
+	assert.deepEqual(outOnlyJson.iterations[0].staged_paths, ["other.txt"]);
+	assert.deepEqual(fOutOnly.readState().resolvedIds, ["PRRT_1"]);
+
+	// 4b. ツール使用拒否時は拒否詳細を出力し、書きかけの変更を自動ロールバックする（既存の除外ファイルは保持）
+	const fDenied = fixture(t);
+	fs.writeFileSync(path.join(fDenied.repoDir, ".gitignore"), ".reviews/\n");
+	fDenied.runGit(fDenied.repoDir, "add", ".gitignore");
+	fDenied.runGit(fDenied.repoDir, "commit", "-m", "ignore reviews");
+	fDenied.runGit(fDenied.repoDir, "push", "origin", "feat/25-sample");
+	fs.mkdirSync(path.join(fDenied.repoDir, ".reviews"), { recursive: true });
+	fs.writeFileSync(
+		path.join(fDenied.repoDir, ".reviews/keep.json"),
+		'{"keep":true}\n',
+	);
+	const sDenied = fDenied.readState();
+	sDenied.headSha = fDenied.runGit(fDenied.repoDir, "rev-parse", "HEAD");
+	sDenied.aiScript = { mode: "denied-action" };
+	fDenied.writeState(sDenied);
+	const deniedRes = fDenied.run(
+		{},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+	);
+	assert.equal(deniedRes.status, 1);
 	assert.match(
-		partialFileRes.stderr,
-		/対象ファイルに変更がありません: other\.txt/,
+		deniedRes.stderr,
+		/ツール使用が拒否されたため、構造化出力を取得できませんでした（write_file \(Write\): \.github\/workflows\/ci\.yml）。/,
 	);
-	assert.equal(fPartialFile.readState().resolvedIds.length, 0);
-	assert.deepEqual(fPartialFile.readState().labels, [
+	const deniedJson = JSON.parse(deniedRes.stdout);
+	assert.equal(deniedJson.status, "failed");
+	assert.equal(deniedJson.rolled_back, true);
+	assert.equal(
+		fs.readFileSync(path.join(fDenied.repoDir, "app.txt"), "utf8"),
+		"needs-fix\n",
+	);
+	assert.equal(fs.existsSync(path.join(fDenied.repoDir, "tmp-dir")), false);
+	assert.equal(
+		fs.readFileSync(path.join(fDenied.repoDir, ".reviews/keep.json"), "utf8"),
+		'{"keep":true}\n',
+	);
+	assert.equal(fDenied.runGit(fDenied.repoDir, "status", "--porcelain"), "");
+	assert.deepEqual(fDenied.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
 
-	// 4. 既存の追跡済みファイルをスレッド対象外で編集した場合は拒否する
-	const fTracked = fixture(t);
-	fs.writeFileSync(path.join(fTracked.repoDir, "other.txt"), "initial\n");
-	fTracked.runGit(fTracked.repoDir, "add", "other.txt");
-	fTracked.runGit(fTracked.repoDir, "commit", "-m", "add other");
-	fTracked.runGit(fTracked.repoDir, "push", "origin", "feat/25-sample");
-	const sTracked = fTracked.readState();
-	sTracked.headSha = fTracked.runGit(fTracked.repoDir, "rev-parse", "HEAD");
-	sTracked.aiScript = { mode: "tracked-out-of-scope" };
-	fTracked.writeState(sTracked);
-	const trackedRes = fTracked.run(
-		{},
-		"mise",
-		"run",
-		"mdw:review:fix",
-		"--pr",
-		pr,
-	);
-	assert.equal(trackedRes.status, 1);
-	assert.match(trackedRes.stderr, /対象スレッド外のファイル（other\.txt）/);
-	assert.deepEqual(fTracked.readState().labels, [
-		{ issue: 25, labels: ["mdw:wait"] },
-	]);
+	// 4c. 出力不正（不正 JSON・不正計画）時も書きかけの変更を自動ロールバックする
+	for (const mode of ["invalid-json", "bad-plan"]) {
+		const fBadOut = fixture(t);
+		fBadOut.writeState({
+			...fBadOut.readState(),
+			aiScript: { mode },
+		});
+		const badOutRes = fBadOut.run(
+			{},
+			"mise",
+			"run",
+			"mdw:review:fix",
+			"--pr",
+			pr,
+		);
+		assert.equal(badOutRes.status, 1);
+		const badOutJson = JSON.parse(badOutRes.stdout);
+		assert.equal(badOutJson.status, "failed");
+		assert.equal(badOutJson.rolled_back, true);
+		assert.equal(
+			fs.readFileSync(path.join(fBadOut.repoDir, "app.txt"), "utf8"),
+			"needs-fix\n",
+		);
+		assert.equal(fBadOut.runGit(fBadOut.repoDir, "status", "--porcelain"), "");
+	}
 
-	// 5. needs_human のみ返しつつ作業ツリーを変更した場合は拒否して mdw:wait を付与する
+	// 5. needs_human のみ返しつつ作業ツリーを変更した場合は自動ロールバックし mdw:wait を付与する
 	const fStray = fixture(t);
 	fStray.writeState({
 		...fStray.readState(),
@@ -1029,6 +1197,12 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 	);
 	const strayJson = JSON.parse(strayRes.stdout);
 	assert.equal(strayJson.status, "failed");
+	assert.equal(strayJson.rolled_back, true);
+	assert.equal(
+		fs.readFileSync(path.join(fStray.repoDir, "app.txt"), "utf8"),
+		"needs-fix\n",
+	);
+	assert.equal(fStray.runGit(fStray.repoDir, "status", "--porcelain"), "");
 	assert.deepEqual(fStray.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
@@ -1071,7 +1245,13 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 	assert.match(excerptRes.stderr, /verify-detail-boom/);
 	const excerptJson = JSON.parse(excerptRes.stdout);
 	assert.equal(excerptJson.status, "failed");
+	assert.equal(excerptJson.failure_reason, "verify_failed");
+	assert.equal(excerptJson.rolled_back, false);
 	assert.match(excerptJson.verification_output_excerpt, /verify-detail-boom/);
+	assert.equal(
+		fs.readFileSync(path.join(fExcerpt.repoDir, "app.txt"), "utf8"),
+		"fixed-1\n",
+	);
 
 	const fPushWait = fixture(t);
 	fPushWait.runGit(
@@ -1126,6 +1306,15 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 		ignoredRes.stderr,
 		/Git 除外対象（\.gitignore）のファイルが変更されたため中断しました: mise\.local\.toml/,
 	);
+	assert.equal(JSON.parse(ignoredRes.stdout).rolled_back, true);
+	assert.equal(
+		fs.readFileSync(path.join(fIgnored.repoDir, "app.txt"), "utf8"),
+		"needs-fix\n",
+	);
+	assert.equal(
+		fs.existsSync(path.join(fIgnored.repoDir, "mise.local.toml")),
+		false,
+	);
 	assert.equal(
 		fs.existsSync(path.join(fIgnored.repoDir, "ran-ignored.txt")),
 		false,
@@ -1133,6 +1322,93 @@ test("複数反復完走・未変更 fixed 検出・既存ファイル範囲外�
 	assert.deepEqual(fIgnored.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
+});
+
+test("validateChangedPaths と rollbackWorkingTree の単体動作を検証する", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mdw-review-fix-unit-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const runGit = (...args: string[]) => {
+		const res = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+		assert.equal(res.status, 0, res.stderr || String(res.error));
+		return res.stdout.trim();
+	};
+	runGit("init", "-b", "main");
+	runGit("config", "commit.gpgsign", "false");
+	runGit("config", "user.name", "Test User");
+	runGit("config", "user.email", "test@example.invalid");
+	fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.local\n.cache/\n");
+	fs.writeFileSync(path.join(dir, "app.txt"), "before\n");
+	fs.writeFileSync(path.join(dir, "caller.txt"), "caller-before\n");
+	runGit("add", ".");
+	runGit("commit", "-m", "initial");
+
+	// 非保護ファイル（既存変更・新規追加）を許可し、保護対象・シンボリックリンクを拒否する。
+	fs.writeFileSync(path.join(dir, "app.txt"), "after\n");
+	fs.writeFileSync(path.join(dir, "caller.txt"), "caller-after\n");
+	fs.writeFileSync(path.join(dir, "new-helper.txt"), "helper\n");
+	const ok = validateChangedPaths(
+		{
+			entries: [
+				{ status: " M", path: "app.txt" },
+				{ status: " M", path: "caller.txt" },
+				{ status: "??", path: "new-helper.txt" },
+			],
+		},
+		dir,
+	);
+	assert.deepEqual(ok.paths, ["app.txt", "caller.txt", "new-helper.txt"]);
+	assert.equal(ok.touchesVerificationCode, false);
+
+	assert.throws(
+		() =>
+			validateChangedPaths(
+				{ entries: [{ status: "??", path: ".github/workflows/ci.yml" }] },
+				dir,
+			),
+		/保護対象ファイル/,
+	);
+	assert.throws(
+		() =>
+			validateChangedPaths(
+				{ entries: [{ status: "??", path: "mise.toml" }] },
+				dir,
+			),
+		/保護対象ファイル/,
+	);
+	fs.symlinkSync(path.join(dir, "app.txt"), path.join(dir, "link.txt"));
+	assert.throws(
+		() =>
+			validateChangedPaths(
+				{ entries: [{ status: "??", path: "link.txt" }] },
+				dir,
+			),
+		/シンボリックリンク/,
+	);
+	fs.unlinkSync(path.join(dir, "link.txt"));
+
+	// rollbackWorkingTree が既存の除外ファイルを保持しつつ、追跡変更・新規ファイル・新規除外ファイルを元に戻す。
+	fs.mkdirSync(path.join(dir, ".cache"), { recursive: true });
+	fs.writeFileSync(path.join(dir, ".cache/existing.bin"), "keep\n");
+	const ignoredBefore = await snapshotIgnoredFiles(dir);
+	fs.writeFileSync(path.join(dir, "ignored.local"), "new-ignored\n");
+	fs.mkdirSync(path.join(dir, "untracked-dir"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "untracked-dir/file.txt"), "remove-me\n");
+
+	await rollbackWorkingTree(dir, { ignoredBefore });
+
+	assert.equal(fs.readFileSync(path.join(dir, "app.txt"), "utf8"), "before\n");
+	assert.equal(
+		fs.readFileSync(path.join(dir, "caller.txt"), "utf8"),
+		"caller-before\n",
+	);
+	assert.equal(fs.existsSync(path.join(dir, "new-helper.txt")), false);
+	assert.equal(fs.existsSync(path.join(dir, "untracked-dir")), false);
+	assert.equal(fs.existsSync(path.join(dir, "ignored.local")), false);
+	assert.equal(
+		fs.readFileSync(path.join(dir, ".cache/existing.bin"), "utf8"),
+		"keep\n",
+	);
+	assert.equal(runGit("status", "--porcelain"), "");
 });
 
 test("検証コマンドは MDW_VERIFY_TIMEOUT_SECONDS を独立して参照する", async (t) => {
