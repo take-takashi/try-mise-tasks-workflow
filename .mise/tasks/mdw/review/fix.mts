@@ -12,6 +12,7 @@ import { verifyOpenPullRequest } from "../_lib/github-pr.mts";
 import {
 	assertNoIgnoredFileChanges,
 	buildFixPrompt,
+	buildWritableDenyPaths,
 	commitAndPushFixes,
 	fixPlanSchema,
 	listWorkingTreeChanges,
@@ -28,7 +29,6 @@ import {
 	validateFixPlan,
 	validateFixPrompt,
 	verifyLocalWorktreeMatchesPr,
-	writableDenyPaths,
 } from "../_lib/review-fix.mts";
 import { fetchReviewThreads } from "../_lib/review-threads.mts";
 
@@ -148,8 +148,11 @@ export async function run({
 		let rollbackOnFailure = false;
 		let ignoredBefore: Map<string, string> | null = null;
 		try {
-			// AI 実行前に .gitignore 対象ファイルの状態を記録し、保護対象を除いたリポジトリ全体への書き込みを許可して実行する。
+			// AI 実行前に .gitignore 対象ファイルと実在する保護対象を収集し、保護対象を除いたリポジトリ全体への書き込みを許可して実行する。
 			ignoredBefore = await snapshotIgnoredFiles(worktree.root, { env });
+			const denyWritePaths = buildWritableDenyPaths(worktree.root, {
+				ignoredBefore,
+			});
 			const prompt = buildFixPrompt(target, fixableThreads);
 			rollbackOnFailure = true;
 			const { data } = await agent.runWritableStructured(
@@ -158,7 +161,7 @@ export async function run({
 				fixPlanSchema,
 				{
 					allowWritePaths: [worktree.root],
-					denyWritePaths: writableDenyPaths,
+					denyWritePaths,
 					role: "fix",
 				},
 			);

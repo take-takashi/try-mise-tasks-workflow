@@ -16,12 +16,12 @@ import {
 import { readOriginGithubRepo } from "./pr.mts";
 import {
 	assertNoIgnoredFileChanges,
+	buildWritableDenyPaths,
 	isVerificationExecutablePath,
 	listWorkingTreeChanges,
 	runVerificationCommand,
 	snapshotIgnoredFiles,
 	validateChangedPaths,
-	writableDenyPaths,
 } from "./review-fix.mts";
 import { fetchReviewThreads } from "./review-threads.mts";
 import {
@@ -559,6 +559,10 @@ export async function runImplementStage({
 	const dotGitBefore = snapshotDotGitEntry(worktreePath);
 	const gitStateBefore = await readGitState(worktreePath, { env });
 	const allowedIgnoredPatterns = resolveCleanIgnoredPaths({ env });
+	const denyWritePaths = buildWritableDenyPaths(worktreePath, {
+		ignoredBefore,
+		allowedIgnoredPatterns,
+	});
 	const prompt = buildImplementPrompt({
 		issue,
 		cwd: worktreePath,
@@ -570,7 +574,7 @@ export async function runImplementStage({
 		implementResultSchema,
 		{
 			allowWritePaths: [worktreePath],
-			denyWritePaths: writableDenyPaths,
+			denyWritePaths,
 			allowSandboxCommands: true,
 			role: "implement",
 		},

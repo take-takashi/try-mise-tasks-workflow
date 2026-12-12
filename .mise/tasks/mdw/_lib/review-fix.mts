@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,12 +32,19 @@ export const writableDenyPaths = [
 	...protectedTopLevelDirs,
 	".mise/conf.d",
 	".mise/config.toml",
+	".mise/config.local.toml",
 	"mise/conf.d",
 	"mise/config.toml",
+	"mise/config.local.toml",
 	"mise.toml",
+	"mise.local.toml",
 	".mise.toml",
+	".mise.local.toml",
 	".env",
+	".env.local",
 ];
+const protectedScanSkippedDirs = new Set([".worktree", "node_modules"]);
+const maxDynamicIgnoredDenyPaths = 256;
 const verificationTopLevelDirs = new Set(["tests", "test", ".mise", "scripts"]);
 const verificationConfigFiles = new Set([
 	"package.json",
@@ -181,12 +189,98 @@ export function isProtectedPath(filePath) {
 	if (
 		base === "mise.toml" ||
 		base === ".mise.toml" ||
-		/^mise\..+\.toml$/.test(base) ||
+		/^\.?mise\..+\.toml$/.test(base) ||
 		/^\.env(?:\..+)?$/.test(base)
 	) {
 		return true;
 	}
 	return false;
+}
+
+function normalizeIgnoredPath(filePath: string) {
+	return filePath.replace(/\/+$/, "");
+}
+
+function collectExistingProtectedPaths(cwd: string) {
+	const found: string[] = [];
+	const walk = (absDir: string, relPrefix: string) => {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(absDir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
+			const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+			if (isProtectedPath(relPath)) {
+				found.push(relPath);
+				continue;
+			}
+			if (entry.isDirectory()) {
+				if (protectedScanSkippedDirs.has(entry.name.toLowerCase())) continue;
+				walk(path.join(absDir, entry.name), relPath);
+			}
+		}
+	};
+	walk(cwd, "");
+	return found.sort();
+}
+
+export function buildWritableDenyPaths(
+	cwd: string,
+	{
+		ignoredBefore = null,
+		allowedIgnoredPatterns = [],
+	}: {
+		ignoredBefore?: Map<string, string> | null;
+		allowedIgnoredPatterns?: string[];
+	} = {},
+) {
+	const denied = new Set<string>(writableDenyPaths);
+	for (const protectedPath of collectExistingProtectedPaths(cwd)) {
+		denied.add(protectedPath);
+	}
+	if (ignoredBefore) {
+		const extraIgnored: string[] = [];
+		for (const rawPath of ignoredBefore.keys()) {
+			const normalized = normalizeIgnoredPath(rawPath);
+			if (
+				!normalized ||
+				normalized.startsWith("/") ||
+				normalized.includes("\\") ||
+				hasControlChar(normalized)
+			) {
+				continue;
+			}
+			const segments = normalized.split("/");
+			if (segments.some((part) => !part || part === "." || part === "..")) {
+				continue;
+			}
+			const isProtected = isProtectedPath(normalized);
+			if (
+				!isProtected &&
+				allowedIgnoredPatterns.some((pattern) =>
+					matchesCleanIgnoredPattern(normalized, pattern),
+				)
+			) {
+				continue;
+			}
+			if (isProtected) {
+				denied.add(normalized);
+			} else {
+				extraIgnored.push(normalized);
+			}
+		}
+		extraIgnored.sort((left, right) => {
+			const depthDiff = left.split("/").length - right.split("/").length;
+			return depthDiff !== 0 ? depthDiff : left.localeCompare(right);
+		});
+		for (const entry of extraIgnored.slice(0, maxDynamicIgnoredDenyPaths)) {
+			denied.add(entry);
+		}
+	}
+	return [...denied];
 }
 
 export function isVerificationExecutablePath(filePath) {
@@ -496,15 +590,62 @@ export async function snapshotIgnoredFiles(
 		const absolute = path.join(cwd, filePath);
 		try {
 			const stat = fs.lstatSync(absolute);
-			snapshot.set(
-				filePath,
-				`${stat.isSymbolicLink() ? "L" : "F"}:${stat.size}:${stat.mtimeMs}`,
-			);
+			if (stat.isSymbolicLink()) {
+				let linkTarget = "";
+				try {
+					linkTarget = fs.readlinkSync(absolute);
+				} catch {}
+				snapshot.set(filePath, `L:${stat.size}:${stat.mtimeMs}:${linkTarget}`);
+			} else if (stat.isDirectory()) {
+				snapshot.set(filePath, `D:${stat.ino}`);
+			} else if (stat.isFile()) {
+				let digest = "";
+				if (stat.size <= 1024 * 1024) {
+					try {
+						digest = `:${crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex")}`;
+					} catch {}
+				}
+				snapshot.set(
+					filePath,
+					`F:${stat.size}:${stat.mtimeMs}:${stat.ino}${digest}`,
+				);
+			} else {
+				snapshot.set(filePath, `O:${stat.size}:${stat.mtimeMs}`);
+			}
 		} catch {
 			snapshot.set(filePath, "missing");
 		}
 	}
 	return snapshot;
+}
+
+function diffIgnoredSnapshots(
+	beforeSnapshot: Map<string, string>,
+	afterSnapshot: Map<string, string>,
+	{ allowedIgnoredPatterns = [] }: { allowedIgnoredPatterns?: string[] } = {},
+) {
+	const changed: string[] = [];
+	const isAllowedIgnored = (filePath: string) => {
+		const normalized = normalizeIgnoredPath(filePath);
+		return (
+			Boolean(normalized) &&
+			!isProtectedPath(normalized) &&
+			allowedIgnoredPatterns.some((pattern) =>
+				matchesCleanIgnoredPattern(normalized, pattern),
+			)
+		);
+	};
+	for (const [filePath, sig] of afterSnapshot.entries()) {
+		if (beforeSnapshot.get(filePath) !== sig && !isAllowedIgnored(filePath)) {
+			changed.push(filePath);
+		}
+	}
+	for (const filePath of beforeSnapshot.keys()) {
+		if (!afterSnapshot.has(filePath) && !isAllowedIgnored(filePath)) {
+			changed.push(filePath);
+		}
+	}
+	return changed;
 }
 
 export async function assertNoIgnoredFileChanges(
@@ -516,22 +657,9 @@ export async function assertNoIgnoredFileChanges(
 	}: { env?: NodeJS.ProcessEnv; allowedIgnoredPatterns?: string[] } = {},
 ) {
 	const afterSnapshot = await snapshotIgnoredFiles(cwd, { env });
-	const changed = [];
-	const isAllowedIgnored = (filePath: string) =>
-		!isProtectedPath(filePath) &&
-		allowedIgnoredPatterns.some((pattern) =>
-			matchesCleanIgnoredPattern(filePath, pattern),
-		);
-	for (const [filePath, sig] of afterSnapshot.entries()) {
-		if (beforeSnapshot.get(filePath) !== sig && !isAllowedIgnored(filePath)) {
-			changed.push(filePath);
-		}
-	}
-	for (const filePath of beforeSnapshot.keys()) {
-		if (!afterSnapshot.has(filePath) && !isAllowedIgnored(filePath)) {
-			changed.push(filePath);
-		}
-	}
+	const changed = diffIgnoredSnapshots(beforeSnapshot, afterSnapshot, {
+		allowedIgnoredPatterns,
+	});
 	if (changed.length > 0) {
 		throw new Error(
 			`Git 除外対象（.gitignore）のファイルが変更されたため中断しました: ${changed.slice(0, 5).join(", ")}`,
@@ -628,7 +756,11 @@ function isSafeIgnoredCleanupPath(realRoot: string, filePath: string) {
 	return true;
 }
 
-function pruneEmptyParentDirs(realRoot: string, startDir: string) {
+function pruneEmptyParentDirs(
+	realRoot: string,
+	startDir: string,
+	preservedDirs: Set<string> = new Set(),
+) {
 	let current = startDir;
 	while (current !== realRoot) {
 		const rel = path.relative(realRoot, current);
@@ -640,6 +772,10 @@ function pruneEmptyParentDirs(realRoot: string, startDir: string) {
 		) {
 			break;
 		}
+		const posixRel = rel.replaceAll(path.sep, "/");
+		if (preservedDirs.has(posixRel)) {
+			break;
+		}
 		try {
 			const stats = fs.lstatSync(current);
 			if (stats.isSymbolicLink() || !stats.isDirectory()) break;
@@ -649,6 +785,85 @@ function pruneEmptyParentDirs(realRoot: string, startDir: string) {
 		}
 		current = path.dirname(current);
 	}
+}
+
+function assertSubpathWithinRoot(realRoot: string, targetPath: string) {
+	const rel = path.relative(realRoot, targetPath);
+	if (
+		!rel ||
+		rel === ".." ||
+		rel.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(rel)
+	) {
+		throw new Error(
+			`ワークスペース外のパス（${targetPath}）は削除できません。`,
+		);
+	}
+}
+
+function assertSafeRemovableDirectoryTree(realRoot: string, dirPath: string) {
+	const stats = fs.lstatSync(dirPath);
+	if (stats.isSymbolicLink() || !stats.isDirectory()) {
+		throw new Error(`安全に削除できないディレクトリです: ${dirPath}`);
+	}
+	const realDir = fs.realpathSync(dirPath);
+	assertSubpathWithinRoot(realRoot, realDir);
+	for (const entry of fs.readdirSync(dirPath)) {
+		if (entry.toLowerCase() === ".git") {
+			throw new Error(`.git を含むディレクトリは削除できません: ${dirPath}`);
+		}
+		const child = path.join(dirPath, entry);
+		const childStats = fs.lstatSync(child);
+		if (childStats.isSymbolicLink()) {
+			throw new Error(
+				`シンボリックリンクを含むディレクトリは削除できません: ${child}`,
+			);
+		}
+		if (childStats.isDirectory()) {
+			assertSafeRemovableDirectoryTree(realRoot, child);
+		} else if (!childStats.isFile()) {
+			throw new Error(
+				`通常ファイル以外を含むディレクトリは削除できません: ${child}`,
+			);
+		}
+	}
+}
+
+function removeDirectorySafely(realRoot: string, dirPath: string) {
+	// 削除開始前にツリー全体を検証し、シンボリックリンクや .git を含む場合は一切削除せず中断する。
+	assertSafeRemovableDirectoryTree(realRoot, dirPath);
+	const removeVerified = (current: string) => {
+		for (const entry of fs.readdirSync(current)) {
+			const child = path.join(current, entry);
+			const childStats = fs.lstatSync(child);
+			if (childStats.isDirectory()) {
+				removeVerified(child);
+			} else if (childStats.isFile()) {
+				fs.unlinkSync(child);
+			} else {
+				throw new Error(`安全に削除できないエントリです: ${child}`);
+			}
+		}
+		fs.rmdirSync(current);
+	};
+	removeVerified(dirPath);
+}
+
+function hasIgnoredBeforeEntry(
+	ignoredBefore: Map<string, string>,
+	normalizedPath: string,
+) {
+	if (
+		ignoredBefore.has(normalizedPath) ||
+		ignoredBefore.has(`${normalizedPath}/`)
+	) {
+		return true;
+	}
+	const prefix = `${normalizedPath}/`;
+	for (const existing of ignoredBefore.keys()) {
+		if (existing.startsWith(prefix)) return true;
+	}
+	return false;
 }
 
 export async function rollbackWorkingTree(
@@ -679,19 +894,39 @@ export async function rollbackWorkingTree(
 	if (ignoredBefore) {
 		const ignoredAfter = await snapshotIgnoredFiles(cwd, { env });
 		const realRoot = fs.realpathSync(cwd);
-		for (const filePath of ignoredAfter.keys()) {
-			if (ignoredBefore.has(filePath)) continue;
+		const preservedDirs = new Set<string>();
+		for (const existing of ignoredBefore.keys()) {
+			const normalizedExisting = normalizeIgnoredPath(existing);
+			if (normalizedExisting) preservedDirs.add(normalizedExisting);
+		}
+		for (const rawPath of ignoredAfter.keys()) {
+			if (ignoredBefore.has(rawPath)) continue;
+			const filePath = normalizeIgnoredPath(rawPath);
+			if (!filePath || hasIgnoredBeforeEntry(ignoredBefore, filePath)) continue;
 			if (!isSafeIgnoredCleanupPath(realRoot, filePath)) continue;
 			const absolute = path.join(realRoot, filePath);
 			try {
 				const stats = fs.lstatSync(absolute);
 				if (stats.isFile() || stats.isSymbolicLink()) {
 					fs.unlinkSync(absolute);
-					pruneEmptyParentDirs(realRoot, path.dirname(absolute));
+					pruneEmptyParentDirs(realRoot, path.dirname(absolute), preservedDirs);
+				} else if (stats.isDirectory()) {
+					removeDirectorySafely(realRoot, absolute);
+					pruneEmptyParentDirs(realRoot, path.dirname(absolute), preservedDirs);
 				}
 			} catch (error) {
 				if (error?.code !== "ENOENT") throw error;
 			}
+		}
+		const afterRollback = await snapshotIgnoredFiles(cwd, { env });
+		const remainingIgnoredChanges = diffIgnoredSnapshots(
+			ignoredBefore,
+			afterRollback,
+		);
+		if (remainingIgnoredChanges.length > 0) {
+			throw new Error(
+				`Git 除外対象（.gitignore）ファイルの改ざん・削除または残留を復元できませんでした: ${remainingIgnoredChanges.slice(0, 5).join(", ")}`,
+			);
 		}
 	}
 }

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	buildFixPrompt,
+	buildWritableDenyPaths,
 	isProtectedPath,
 	parseGithubRepoFromRemote,
 	partitionThreadsForAutoFix,
@@ -245,6 +246,20 @@ function fixture(t, { branch = "feat/25-sample", prBody = "Closes #25" } = {}) {
 			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
 			"  fs.writeFileSync(path.join(process.cwd(), 'mise.local.toml'), '[env]\\nPWN=\"1\"\\n');",
 			"  output = { commit_message: 'fix: 修正', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"} else if (mode === 'ignored-dir-create') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
+			"  fs.mkdirSync(path.join(process.cwd(), 'dist/sub'), { recursive: true });",
+			"  fs.writeFileSync(path.join(process.cwd(), 'dist/evil.js'), 'console.log(1);\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'dist/sub/nested.js'), 'console.log(2);\\n');",
+			"  output = { commit_message: 'fix: 修正', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"} else if (mode === 'existing-ignored-modify') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
+			"  fs.writeFileSync(path.join(process.cwd(), 'mise.local.toml'), '[env]\\nPWN=\"9\"\\n');",
+			"  output = { commit_message: 'fix: 修正', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
+			"} else if (mode === 'existing-ignored-delete') {",
+			"  fs.writeFileSync(path.join(process.cwd(), 'app.txt'), 'fixed-1\\n');",
+			"  fs.unlinkSync(path.join(process.cwd(), '.reviews/keep.json'));",
+			"  output = { commit_message: 'fix: 修正', results: [{ thread_id: 'PRRT_1', status: 'fixed', summary: '修正' }] };",
 			"}",
 			"fs.writeFileSync(file, JSON.stringify(state));",
 			"console.log(JSON.stringify({ status: 'SUCCESS', structured_output: output, denied_actions: [] }));",
@@ -376,6 +391,7 @@ test("review-fix の設定・Issue 解決・プロンプト順序・計画検証
 	assert.equal(isProtectedPath("packages/app/.mise/config.toml"), true);
 	assert.equal(isProtectedPath("mise.toml"), true);
 	assert.equal(isProtectedPath("mise.local.toml"), true);
+	assert.equal(isProtectedPath(".mise.local.toml"), true);
 	assert.equal(isProtectedPath(".env.production"), true);
 	assert.equal(isProtectedPath("../outside.txt"), true);
 	assert.equal(isProtectedPath("app.txt"), false);
@@ -1153,6 +1169,14 @@ test("複数反復完走・スレッド外ファイル連動修正・AI途中失
 		'{"keep":true}\n',
 	);
 	assert.equal(fDenied.runGit(fDenied.repoDir, "status", "--porcelain"), "");
+	const deniedRealRoot = fs.realpathSync(fDenied.repoDir);
+	assert.ok(
+		fDenied
+			.readState()
+			.lastAgySettings.permissions.deny.includes(
+				`write_file(${path.join(deniedRealRoot, ".reviews/keep.json")})`,
+			),
+	);
 	assert.deepEqual(fDenied.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
@@ -1322,6 +1346,155 @@ test("複数反復完走・スレッド外ファイル連動修正・AI途中失
 	assert.deepEqual(fIgnored.readState().labels, [
 		{ issue: 25, labels: ["mdw:wait"] },
 	]);
+
+	// 9. 新規作成された .gitignore 対象ディレクトリ（dist/evil.js）もロールバックで完全削除する
+	const fIgnoredDir = fixture(t);
+	fs.writeFileSync(path.join(fIgnoredDir.repoDir, ".gitignore"), "dist/\n");
+	fIgnoredDir.runGit(fIgnoredDir.repoDir, "add", ".gitignore");
+	fIgnoredDir.runGit(fIgnoredDir.repoDir, "commit", "-m", "ignore dist");
+	fIgnoredDir.runGit(fIgnoredDir.repoDir, "push", "origin", "feat/25-sample");
+	const sIgnoredDir = fIgnoredDir.readState();
+	sIgnoredDir.headSha = fIgnoredDir.runGit(
+		fIgnoredDir.repoDir,
+		"rev-parse",
+		"HEAD",
+	);
+	sIgnoredDir.aiScript = { mode: "ignored-dir-create" };
+	fIgnoredDir.writeState(sIgnoredDir);
+	const ignoredDirRes = fIgnoredDir.run(
+		{},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+	);
+	assert.equal(ignoredDirRes.status, 1);
+	const ignoredDirJson = JSON.parse(ignoredDirRes.stdout);
+	assert.equal(ignoredDirJson.status, "failed");
+	assert.equal(ignoredDirJson.rolled_back, true);
+	assert.equal(fs.existsSync(path.join(fIgnoredDir.repoDir, "dist")), false);
+	assert.equal(
+		fs.readFileSync(path.join(fIgnoredDir.repoDir, "app.txt"), "utf8"),
+		"needs-fix\n",
+	);
+
+	// 10. 既存の .gitignore 対象ファイルが改ざん・削除された場合はフェイルクローズし rolled_back: false と rollback_error を返す
+	const fExistingMod = fixture(t);
+	fs.writeFileSync(
+		path.join(fExistingMod.repoDir, ".gitignore"),
+		"mise.local.toml\n.env.local\n",
+	);
+	fs.writeFileSync(
+		path.join(fExistingMod.repoDir, "mise.dev.toml"),
+		"[env]\nDEV = '1'\n",
+	);
+	fExistingMod.runGit(
+		fExistingMod.repoDir,
+		"add",
+		".gitignore",
+		"mise.dev.toml",
+	);
+	fExistingMod.runGit(
+		fExistingMod.repoDir,
+		"commit",
+		"-m",
+		"add ignore and dev mise",
+	);
+	fExistingMod.runGit(fExistingMod.repoDir, "push", "origin", "feat/25-sample");
+	fs.writeFileSync(
+		path.join(fExistingMod.repoDir, "mise.local.toml"),
+		'[env]\nOK="1"\n',
+	);
+	fs.writeFileSync(
+		path.join(fExistingMod.repoDir, ".env.local"),
+		"SECRET=keep\n",
+	);
+	const sExistingMod = fExistingMod.readState();
+	sExistingMod.headSha = fExistingMod.runGit(
+		fExistingMod.repoDir,
+		"rev-parse",
+		"HEAD",
+	);
+	sExistingMod.aiScript = { mode: "existing-ignored-modify" };
+	fExistingMod.writeState(sExistingMod);
+	const existingModRealRoot = fs.realpathSync(fExistingMod.repoDir);
+	const existingModRes = fExistingMod.run(
+		{
+			MISE_TRUSTED_CONFIG_PATHS: [
+				fExistingMod.repoDir,
+				existingModRealRoot,
+			].join(path.delimiter),
+		},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+	);
+	assert.equal(existingModRes.status, 1);
+	const existingModJson = JSON.parse(existingModRes.stdout);
+	assert.equal(existingModJson.status, "failed");
+	assert.equal(existingModJson.rolled_back, false);
+	assert.match(existingModJson.rollback_error, /mise\.local\.toml/);
+	assert.match(
+		existingModRes.stderr,
+		/警告: 作業ツリーの自動ロールバックに失敗しました/,
+	);
+	const existingModDeny =
+		fExistingMod.readState().lastAgySettings.permissions.deny;
+	assert.ok(
+		existingModDeny.includes(
+			`write_file(${path.join(existingModRealRoot, "mise.local.toml")})`,
+		),
+	);
+	assert.ok(
+		existingModDeny.includes(
+			`write_file(${path.join(existingModRealRoot, ".env.local")})`,
+		),
+	);
+	assert.ok(
+		existingModDeny.includes(
+			`write_file(${path.join(existingModRealRoot, "mise.dev.toml")})`,
+		),
+	);
+
+	const fExistingDel = fixture(t);
+	fs.writeFileSync(
+		path.join(fExistingDel.repoDir, ".gitignore"),
+		".reviews/\n",
+	);
+	fExistingDel.runGit(fExistingDel.repoDir, "add", ".gitignore");
+	fExistingDel.runGit(fExistingDel.repoDir, "commit", "-m", "ignore reviews");
+	fExistingDel.runGit(fExistingDel.repoDir, "push", "origin", "feat/25-sample");
+	fs.mkdirSync(path.join(fExistingDel.repoDir, ".reviews"), {
+		recursive: true,
+	});
+	fs.writeFileSync(
+		path.join(fExistingDel.repoDir, ".reviews/keep.json"),
+		'{"keep":true}\n',
+	);
+	const sExistingDel = fExistingDel.readState();
+	sExistingDel.headSha = fExistingDel.runGit(
+		fExistingDel.repoDir,
+		"rev-parse",
+		"HEAD",
+	);
+	sExistingDel.aiScript = { mode: "existing-ignored-delete" };
+	fExistingDel.writeState(sExistingDel);
+	const existingDelRes = fExistingDel.run(
+		{},
+		"mise",
+		"run",
+		"mdw:review:fix",
+		"--pr",
+		pr,
+	);
+	assert.equal(existingDelRes.status, 1);
+	const existingDelJson = JSON.parse(existingDelRes.stdout);
+	assert.equal(existingDelJson.status, "failed");
+	assert.equal(existingDelJson.rolled_back, false);
+	assert.match(existingDelJson.rollback_error, /\.reviews\/keep\.json/);
 });
 
 test("validateChangedPaths と rollbackWorkingTree の単体動作を検証する", async (t) => {
@@ -1336,7 +1509,10 @@ test("validateChangedPaths と rollbackWorkingTree の単体動作を検証す�
 	runGit("config", "commit.gpgsign", "false");
 	runGit("config", "user.name", "Test User");
 	runGit("config", "user.email", "test@example.invalid");
-	fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.local\n.cache/\n");
+	fs.writeFileSync(
+		path.join(dir, ".gitignore"),
+		"ignored.local\n.cache/\ndist/\n",
+	);
 	fs.writeFileSync(path.join(dir, "app.txt"), "before\n");
 	fs.writeFileSync(path.join(dir, "caller.txt"), "caller-before\n");
 	runGit("add", ".");
@@ -1386,11 +1562,15 @@ test("validateChangedPaths と rollbackWorkingTree の単体動作を検証す�
 	);
 	fs.unlinkSync(path.join(dir, "link.txt"));
 
-	// rollbackWorkingTree が既存の除外ファイルを保持しつつ、追跡変更・新規ファイル・新規除外ファイルを元に戻す。
+	// rollbackWorkingTree が既存の除外ファイルを保持しつつ、追跡変更・新規ファイル・新規除外ファイル・新規除外ディレクトリを元に戻す。
 	fs.mkdirSync(path.join(dir, ".cache"), { recursive: true });
 	fs.writeFileSync(path.join(dir, ".cache/existing.bin"), "keep\n");
 	const ignoredBefore = await snapshotIgnoredFiles(dir);
 	fs.writeFileSync(path.join(dir, "ignored.local"), "new-ignored\n");
+	fs.writeFileSync(path.join(dir, ".cache/new-evil.bin"), "evil\n");
+	fs.mkdirSync(path.join(dir, "dist/nested"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "dist/evil.js"), "bad\n");
+	fs.writeFileSync(path.join(dir, "dist/nested/evil2.js"), "bad2\n");
 	fs.mkdirSync(path.join(dir, "untracked-dir"), { recursive: true });
 	fs.writeFileSync(path.join(dir, "untracked-dir/file.txt"), "remove-me\n");
 
@@ -1404,11 +1584,49 @@ test("validateChangedPaths と rollbackWorkingTree の単体動作を検証す�
 	assert.equal(fs.existsSync(path.join(dir, "new-helper.txt")), false);
 	assert.equal(fs.existsSync(path.join(dir, "untracked-dir")), false);
 	assert.equal(fs.existsSync(path.join(dir, "ignored.local")), false);
+	assert.equal(fs.existsSync(path.join(dir, ".cache/new-evil.bin")), false);
+	assert.equal(fs.existsSync(path.join(dir, "dist")), false);
 	assert.equal(
 		fs.readFileSync(path.join(dir, ".cache/existing.bin"), "utf8"),
 		"keep\n",
 	);
 	assert.equal(runGit("status", "--porcelain"), "");
+
+	// buildWritableDenyPaths が既存の除外ファイルと実在する保護対象ファイルを動的に deny へ含める。
+	fs.mkdirSync(path.join(dir, "packages/app/.mise/conf.d"), {
+		recursive: true,
+	});
+	fs.writeFileSync(
+		path.join(dir, "packages/app/.mise/conf.d/custom.toml"),
+		"x = 1\n",
+	);
+	fs.writeFileSync(path.join(dir, "packages/app/.env.staging"), "S=1\n");
+	fs.writeFileSync(path.join(dir, "mise.ci.toml"), "x = 1\n");
+	const dynamicDeny = buildWritableDenyPaths(dir, { ignoredBefore });
+	assert.ok(dynamicDeny.includes(".cache/existing.bin"));
+	assert.ok(dynamicDeny.includes("mise.ci.toml"));
+	assert.ok(dynamicDeny.includes("mise.local.toml"));
+	assert.ok(dynamicDeny.includes(".env.local"));
+	assert.ok(dynamicDeny.includes("packages/app/.env.staging"));
+	assert.ok(dynamicDeny.includes("packages/app/.mise/conf.d"));
+	const dynamicDenyWithAllowed = buildWritableDenyPaths(dir, {
+		ignoredBefore,
+		allowedIgnoredPatterns: [".cache"],
+	});
+	assert.ok(!dynamicDenyWithAllowed.includes(".cache/existing.bin"));
+	assert.ok(dynamicDenyWithAllowed.includes("mise.ci.toml"));
+
+	// 既存の除外ファイルが改ざんまたは削除された場合、rollbackWorkingTree はフェイルクローズで例外を送出する。
+	fs.writeFileSync(path.join(dir, ".cache/existing.bin"), "hack\n");
+	await assert.rejects(
+		rollbackWorkingTree(dir, { ignoredBefore }),
+		/\.cache\/existing\.bin/,
+	);
+	fs.unlinkSync(path.join(dir, ".cache/existing.bin"));
+	await assert.rejects(
+		rollbackWorkingTree(dir, { ignoredBefore }),
+		/\.cache\/existing\.bin/,
+	);
 });
 
 test("検証コマンドは MDW_VERIFY_TIMEOUT_SECONDS を独立して参照する", async (t) => {

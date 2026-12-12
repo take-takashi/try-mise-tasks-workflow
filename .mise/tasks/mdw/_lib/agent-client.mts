@@ -515,15 +515,51 @@ export function timeoutSeconds(
 }
 const maxDeniedActionItems = 5;
 const maxDeniedFieldLength = 160;
-const deniedRedactedKeys = new Set([
-	"content",
-	"new_string",
-	"old_string",
-	"replacement",
-	"target_content",
+const allowedDeniedMetadataKeys = new Set([
 	"code",
-	"diff",
+	"error_code",
+	"errorcode",
+	"type",
+	"kind",
+	"category",
+	"status",
+	"decision",
+	"source",
 ]);
+const subcommandExecutables = new Set([
+	"git",
+	"gh",
+	"mise",
+	"npm",
+	"pnpm",
+	"yarn",
+	"npx",
+	"docker",
+	"kubectl",
+	"cargo",
+	"go",
+	"uv",
+	"pip",
+	"brew",
+	"apt",
+	"systemctl",
+]);
+const deniedCommandSecretPrefixPattern =
+	/^(?:sk|pk|rk|gh[pousr]|glpat|xox[baprs]|akia|asia)[-_]/i;
+const deniedPathTargetKeys = [
+	"path",
+	"file_path",
+	"filePath",
+	"target_path",
+	"targetPath",
+	"target",
+	"file",
+	"Path",
+	"TargetFile",
+] as const;
+const deniedCommandTargetKeys = ["command", "cmd", "CommandLine"] as const;
+const deniedUrlTargetKeys = ["url", "uri", "Url"] as const;
+const deniedPolicyTargetKeys = ["permission", "rule"] as const;
 
 function sanitizeDeniedText(value: unknown, maxLen = maxDeniedFieldLength) {
 	if (typeof value !== "string") return "";
@@ -537,6 +573,74 @@ function sanitizeDeniedText(value: unknown, maxLen = maxDeniedFieldLength) {
 	return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen)}…` : trimmed;
 }
 
+function sanitizeDeniedUrl(raw: unknown) {
+	if (typeof raw !== "string") return "";
+	const trimmed = sanitizeDeniedText(raw, 2048);
+	if (!trimmed) return "";
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.host) {
+			return sanitizeDeniedText(`${parsed.protocol}//${parsed.host}`);
+		}
+		return sanitizeDeniedText(`${parsed.protocol}[redacted]`);
+	} catch {
+		return "[redacted-url]";
+	}
+}
+
+function sanitizeDeniedPathTarget(value: unknown) {
+	const text = sanitizeDeniedText(value);
+	if (!text) return "";
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+		return sanitizeDeniedUrl(value);
+	}
+	return text;
+}
+
+function sanitizeDeniedCommand(raw: unknown) {
+	if (typeof raw !== "string") return "";
+	const normalized = sanitizeDeniedText(raw, 2048);
+	if (!normalized) return "";
+	let rest = normalized;
+	let hadLeadingEnv = false;
+	while (rest) {
+		const envMatch =
+			/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\S+)(?:\s+|$)/.exec(
+				rest,
+			);
+		if (!envMatch) break;
+		hadLeadingEnv = true;
+		rest = rest.slice(envMatch[0].length);
+	}
+	if (!rest) return "[redacted-command]";
+	const tokens = rest.split(/\s+/).filter(Boolean);
+	const firstToken = tokens[0];
+	if (!firstToken || !/^[A-Za-z0-9._/+~-]+$/.test(firstToken)) {
+		return "[redacted-command]";
+	}
+	const execName = firstToken.includes("/")
+		? path.posix.basename(firstToken)
+		: firstToken;
+	if (
+		!/^[a-z][a-z0-9.+-]{0,31}$/.test(execName) ||
+		deniedCommandSecretPrefixPattern.test(execName)
+	) {
+		return "[redacted-command]";
+	}
+	if (subcommandExecutables.has(execName) && tokens.length >= 2) {
+		const subcommand = tokens[1];
+		if (
+			/^[a-z][a-z0-9:-]{0,31}$/.test(subcommand) &&
+			!deniedCommandSecretPrefixPattern.test(subcommand)
+		) {
+			return tokens.length > 2 || hadLeadingEnv
+				? `${execName} ${subcommand} …`
+				: `${execName} ${subcommand}`;
+		}
+	}
+	return tokens.length > 1 || hadLeadingEnv ? `${execName} …` : execName;
+}
+
 function firstStringField(
 	record: Record<string, unknown> | null | undefined,
 	keys: readonly string[],
@@ -544,6 +648,19 @@ function firstStringField(
 	if (!record || typeof record !== "object") return "";
 	for (const key of keys) {
 		const text = sanitizeDeniedText(record[key]);
+		if (text) return text;
+	}
+	return "";
+}
+
+function firstMappedField(
+	record: Record<string, unknown> | null | undefined,
+	keys: readonly string[],
+	mapper: (value: unknown) => string,
+) {
+	if (!record || typeof record !== "object") return "";
+	for (const key of keys) {
+		const text = mapper(record[key]);
 		if (text) return text;
 	}
 	return "";
@@ -565,35 +682,29 @@ function parseNestedRecord(candidate: unknown): Record<string, unknown> | null {
 }
 
 function redactDeniedObject(record: Record<string, unknown>) {
-	const summary: Record<string, unknown> = {};
+	const summary: Record<string, string | number | boolean> = {};
 	for (const [key, value] of Object.entries(record)) {
-		if (deniedRedactedKeys.has(key.toLowerCase())) continue;
-		if (value && typeof value === "object" && !Array.isArray(value)) {
-			const nested: Record<string, unknown> = {};
-			for (const [nKey, nVal] of Object.entries(
-				value as Record<string, unknown>,
-			)) {
-				if (deniedRedactedKeys.has(nKey.toLowerCase())) continue;
-				if (
-					typeof nVal === "string" ||
-					typeof nVal === "number" ||
-					typeof nVal === "boolean"
-				) {
-					nested[nKey] =
-						typeof nVal === "string" ? sanitizeDeniedText(nVal, 80) : nVal;
-				}
-			}
-			if (Object.keys(nested).length > 0) summary[key] = nested;
-		} else if (
-			typeof value === "string" ||
-			typeof value === "number" ||
-			typeof value === "boolean"
-		) {
-			summary[key] =
-				typeof value === "string" ? sanitizeDeniedText(value, 80) : value;
+		if (!allowedDeniedMetadataKeys.has(key.toLowerCase())) continue;
+		if (typeof value === "number" || typeof value === "boolean") {
+			summary[key] = value;
+		} else if (typeof value === "string") {
+			const text = sanitizeDeniedText(value, 64);
+			if (text) summary[key] = text;
 		}
 	}
-	return sanitizeDeniedText(JSON.stringify(summary));
+	if (Object.keys(summary).length > 0) {
+		return sanitizeDeniedText(JSON.stringify(summary));
+	}
+	const keys = Object.keys(record)
+		.map((key) => sanitizeDeniedText(key, 40))
+		.filter(Boolean);
+	if (keys.length === 0) return "";
+	const shownKeys = keys.slice(0, maxDeniedActionItems);
+	const suffix =
+		keys.length > shownKeys.length
+			? `, …+${keys.length - shownKeys.length}`
+			: "";
+	return sanitizeDeniedText(`redacted(keys: ${shownKeys.join(", ")}${suffix})`);
 }
 
 function formatSingleDeniedAction(item: unknown) {
@@ -629,30 +740,22 @@ function formatSingleDeniedAction(item: unknown) {
 		if (nestedInput) break;
 	}
 
-	const targetKeys = [
-		"path",
-		"file_path",
-		"filePath",
-		"target_path",
-		"targetPath",
-		"target",
-		"file",
-		"Path",
-		"TargetFile",
-		"command",
-		"cmd",
-		"CommandLine",
-		"url",
-		"uri",
-		"Url",
-		"resource",
-		"pattern",
-		"permission",
-		"rule",
-	] as const;
 	const target =
-		firstStringField(record, targetKeys) ||
-		firstStringField(nestedInput, targetKeys);
+		firstMappedField(record, deniedPathTargetKeys, sanitizeDeniedPathTarget) ||
+		firstMappedField(
+			nestedInput,
+			deniedPathTargetKeys,
+			sanitizeDeniedPathTarget,
+		) ||
+		firstMappedField(record, deniedCommandTargetKeys, sanitizeDeniedCommand) ||
+		firstMappedField(
+			nestedInput,
+			deniedCommandTargetKeys,
+			sanitizeDeniedCommand,
+		) ||
+		firstMappedField(record, deniedUrlTargetKeys, sanitizeDeniedUrl) ||
+		firstMappedField(nestedInput, deniedUrlTargetKeys, sanitizeDeniedUrl) ||
+		firstStringField(record, deniedPolicyTargetKeys);
 
 	const reason = firstStringField(record, [
 		"reason",
