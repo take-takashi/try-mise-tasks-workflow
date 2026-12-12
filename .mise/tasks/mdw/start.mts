@@ -4,10 +4,12 @@
 //USAGE flag "--text <text>" help="作業内容テキスト（--issue と排他）"
 //USAGE flag "--branch <branch>" help="作成するブランチ名（省略時は Issue または --text から AI 生成）"
 //USAGE flag "--skip-triage" help="難易度トリアージをスキップして worktree 作成のみ行う"
+//USAGE flag "--no-setup" help="MDW_WORKTREE_SETUP_CMD による worktree 作成直後のセットアップをスキップする"
 //USAGE flag "--dry-run" help="AI 呼び出しや worktree 作成を行わず計画だけを表示する"
 
 import { cli, isMainModule } from "./_lib/cli.mts";
 import { fetchGithubIssue, triageTask } from "./_lib/triage.mts";
+import { resolveWorktreeSetupCommand } from "./_lib/worktree.mts";
 import { createWorktree } from "./worktree/new.mts";
 
 export async function run({
@@ -15,6 +17,7 @@ export async function run({
 	text,
 	branch,
 	skipTriage = false,
+	noSetup = false,
 	dryRun = false,
 	cwd = process.env.MISE_ORIGINAL_CWD || process.cwd(),
 	env = process.env,
@@ -23,6 +26,7 @@ export async function run({
 	text?: string;
 	branch?: string;
 	skipTriage?: boolean;
+	noSetup?: boolean;
 	dryRun?: boolean;
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
@@ -62,6 +66,8 @@ export async function run({
 			worktree: {
 				branch: branch ?? null,
 				task: branch ? null : (taskText ?? null),
+				setup_command: resolveWorktreeSetupCommand(env),
+				no_setup: noSetup,
 			},
 		};
 	}
@@ -70,6 +76,7 @@ export async function run({
 	const worktree = await createWorktree({
 		branch,
 		task: branch ? undefined : taskText,
+		noSetup,
 		cwd,
 		env,
 	});
@@ -90,6 +97,7 @@ if (isMainModule(import.meta)) {
 				text: process.env.usage_text,
 				branch: process.env.usage_branch,
 				skipTriage: process.env.usage_skip_triage === "true",
+				noSetup: process.env.usage_no_setup === "true",
 				dryRun: process.env.usage_dry_run === "true",
 			});
 			console.log(JSON.stringify(result, null, 2));
@@ -100,6 +108,7 @@ if (isMainModule(import.meta)) {
 				"usage_text",
 				"usage_branch",
 				"usage_skip_triage",
+				"usage_no_setup",
 				"usage_dry_run",
 			],
 		},

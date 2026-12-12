@@ -29,6 +29,9 @@ export const modelsEnvTemplate = [
 	"MDW_DEFAULT_EFFORT=medium",
 	"MDW_DEFAULT_BILLING=subscription",
 	"",
+	"# worktree 作成直後に自動実行する依存セットアップコマンド（未設定時はスキップ）",
+	"# MDW_WORKTREE_SETUP_CMD=pnpm install --frozen-lockfile",
+	"",
 ].join("\n");
 
 const initEntries = [

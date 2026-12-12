@@ -518,3 +518,197 @@ test("不正な掃除パス指定およびシンボリックリンク経由の�
 		"important\n",
 	);
 });
+
+test("MDW_WORKTREE_SETUP_CMD の実行・未設定・--no-setup・失敗時残存・タイムアウト・不正設定を検証する", async (t) => {
+	const { root } = fixture(t);
+
+	// 1. 未設定および空白のみの場合はセットアップを実行せず成功する。
+	const unsetEnv = { ...process.env };
+	delete unsetEnv.MDW_WORKTREE_SETUP_CMD;
+	const unsetResult = await createWorktree({
+		cwd: root,
+		branch: "feat/setup-unset",
+		env: unsetEnv,
+	});
+	assert.deepEqual(unsetResult.setup, {
+		executed: false,
+		skipped: false,
+		command: null,
+	});
+
+	const blankResult = await createWorktree({
+		cwd: root,
+		branch: "feat/setup-blank",
+		env: { ...unsetEnv, MDW_WORKTREE_SETUP_CMD: "   \t  " },
+	});
+	assert.deepEqual(blankResult.setup, {
+		executed: false,
+		skipped: false,
+		command: null,
+	});
+
+	// 2. MDW_WORKTREE_SETUP_CMD 設定時は新しい worktree を cwd として実行される（関数・CLI 両方）。
+	const setupCmd =
+		'node -e \'require("node:fs").writeFileSync("setup.marker", process.cwd())\'';
+	const setupEnv = { ...unsetEnv, MDW_WORKTREE_SETUP_CMD: setupCmd };
+	const executed = await createWorktree({
+		cwd: root,
+		branch: "feat/setup-run",
+		env: setupEnv,
+	});
+	assert.deepEqual(executed.setup, {
+		executed: true,
+		skipped: false,
+		command: setupCmd,
+	});
+	assert.equal(
+		fs.readFileSync(path.join(executed.path, "setup.marker"), "utf8"),
+		fs.realpathSync(executed.path),
+	);
+
+	const cliExecuted = JSON.parse(
+		run(
+			["mise", "run", "mdw:worktree:new", "--branch", "feat/setup-cli"],
+			root,
+			{
+				env: {
+					...setupEnv,
+					MISE_TRUSTED_CONFIG_PATHS: root,
+				},
+			},
+		),
+	);
+	assert.deepEqual(cliExecuted.setup, {
+		executed: true,
+		skipped: false,
+		command: setupCmd,
+	});
+	assert.equal(
+		fs.readFileSync(path.join(cliExecuted.path, "setup.marker"), "utf8"),
+		fs.realpathSync(cliExecuted.path),
+	);
+
+	// 3. --no-setup 指定時は MDW_WORKTREE_SETUP_CMD があっても実行をスキップする（関数・CLI 両方）。
+	const skipped = await createWorktree({
+		cwd: root,
+		branch: "feat/setup-skip",
+		noSetup: true,
+		env: setupEnv,
+	});
+	assert.deepEqual(skipped.setup, {
+		executed: false,
+		skipped: true,
+		command: setupCmd,
+	});
+	assert.equal(fs.existsSync(path.join(skipped.path, "setup.marker")), false);
+
+	const cliSkipped = JSON.parse(
+		run(
+			[
+				"mise",
+				"run",
+				"mdw:worktree:new",
+				"--branch",
+				"feat/setup-cli-skip",
+				"--no-setup",
+			],
+			root,
+			{
+				env: {
+					...setupEnv,
+					MISE_TRUSTED_CONFIG_PATHS: root,
+				},
+			},
+		),
+	);
+	assert.deepEqual(cliSkipped.setup, {
+		executed: false,
+		skipped: true,
+		command: setupCmd,
+	});
+	assert.equal(
+		fs.existsSync(path.join(cliSkipped.path, "setup.marker")),
+		false,
+	);
+
+	// 4. セットアップ失敗時は worktree パス・終了コード・出力抜粋を示し、worktree を残す。
+	const failedBranchPath = path.join(
+		fs.realpathSync(root),
+		".worktree/fix-setup-fail",
+	);
+	await assert.rejects(
+		createWorktree({
+			cwd: root,
+			branch: "fix/setup-fail",
+			env: {
+				...unsetEnv,
+				MDW_WORKTREE_SETUP_CMD:
+					"node -e 'console.error(\"setup boom\"); process.exit(2)'",
+			},
+		}),
+		(error: Error) => {
+			assert.match(error.message, /終了コード 2/);
+			assert.match(error.message, /setup boom/);
+			assert.ok(error.message.includes(failedBranchPath));
+			return true;
+		},
+	);
+	assert.equal(fs.existsSync(failedBranchPath), true);
+
+	// 5. MDW_WORKTREE_TIMEOUT_SECONDS でタイムアウトした場合はエラーとなり worktree を残す。
+	const timedOutPath = path.join(
+		fs.realpathSync(root),
+		".worktree/fix-setup-timeout",
+	);
+	await assert.rejects(
+		createWorktree({
+			cwd: root,
+			branch: "fix/setup-timeout",
+			env: {
+				...unsetEnv,
+				MDW_WORKTREE_TIMEOUT_SECONDS: "1",
+				MDW_WORKTREE_SETUP_CMD: 'node -e "setTimeout(() => {}, 5000)"',
+			},
+		}),
+		(error: Error) => {
+			assert.match(error.message, /タイムアウト/);
+			assert.ok(error.message.includes(timedOutPath));
+			return true;
+		},
+	);
+	assert.equal(fs.existsSync(timedOutPath), true);
+
+	// 6. MDW_WORKTREE_TIMEOUT_SECONDS が不正値の場合は worktree を作成する前にエラーになる。
+	const invalidTimeoutPath = path.join(
+		fs.realpathSync(root),
+		".worktree/fix-invalid-timeout",
+	);
+	await assert.rejects(
+		createWorktree({
+			cwd: root,
+			branch: "fix/invalid-timeout",
+			env: {
+				...unsetEnv,
+				MDW_WORKTREE_TIMEOUT_SECONDS: "0",
+				MDW_WORKTREE_SETUP_CMD: "true",
+			},
+		}),
+		/MDW_WORKTREE_TIMEOUT_SECONDS/,
+	);
+	assert.equal(fs.existsSync(invalidTimeoutPath), false);
+
+	// 7. MDW_WORKTREE_SETUP_CMD に NUL 文字が含まれる場合はエラーになる。
+	const nulPath = path.join(fs.realpathSync(root), ".worktree/fix-invalid-nul");
+	await assert.rejects(
+		createWorktree({
+			cwd: root,
+			branch: "fix/invalid-nul",
+			env: {
+				...unsetEnv,
+				MDW_WORKTREE_SETUP_CMD: "echo\u0000bad",
+			},
+		}),
+		/NUL/,
+	);
+	assert.equal(fs.existsSync(nulPath), false);
+});
