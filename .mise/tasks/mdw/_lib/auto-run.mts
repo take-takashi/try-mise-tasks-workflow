@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { run as runReviewFix } from "../review/fix.mts";
 import { run as runPost } from "../review/post.mts";
 import { run as runReview } from "../review.mts";
-import { AgentClient } from "./agent-client.mts";
+import { AgentClient, stripSecretEnvironment } from "./agent-client.mts";
+import { runCommand } from "./command.mts";
 import {
 	addIssueComment,
 	addIssueLabels,
@@ -28,6 +29,7 @@ import {
 	runDocsValidationIfPresent,
 	runJudgeInWorkspace,
 } from "./workflow.mts";
+import { resolveCleanIgnoredPaths } from "./worktree.mts";
 
 const defaultPromptDir = fileURLToPath(
 	new URL("../prompts/auto", import.meta.url),
@@ -139,10 +141,12 @@ function listSpecFiles(cwd: string) {
 export function buildImplementPrompt({
 	issue,
 	cwd,
+	verifyCommand,
 	promptDir = defaultPromptDir,
 }: {
 	issue: { number: number; title: string; body?: string; url?: string };
 	cwd: string;
+	verifyCommand?: string;
 	promptDir?: string;
 }) {
 	const guide = validateImplementPrompt(promptDir).trim();
@@ -168,6 +172,17 @@ export function buildImplementPrompt({
 			? `${rawBody.slice(0, maxIssueBodyChars)}\n…（省略）`
 			: rawBody || "（本文なし）";
 
+	const trimmedVerify =
+		typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+	const verifySection = trimmedVerify
+		? [
+				"",
+				"## 検証コマンド（参考）",
+				"実装完了後に MDW が実行する最終検証コマンドです。サンドボックス内で可能な範囲の確認に活用してください:",
+				asPlainText(trimmedVerify),
+			]
+		: [];
+
 	return [
 		guide,
 		"",
@@ -182,6 +197,7 @@ export function buildImplementPrompt({
 		intentSection,
 		"",
 		specsSection,
+		...verifySection,
 	].join("\n");
 }
 
@@ -439,6 +455,144 @@ export async function escalateAutoRunToWait({
 	return { wait_label: waitLabel, wait_comment: waitComment };
 }
 
+type DotGitSnapshot =
+	| { kind: "file"; content: string }
+	| {
+			kind: "dir";
+			head: string | null;
+			config: string | null;
+			hooks: string[];
+	  };
+
+function readOptionalUtf8File(filePath: string) {
+	try {
+		const stats = fs.lstatSync(filePath);
+		if (stats.isSymbolicLink() || !stats.isFile()) {
+			throw new Error(`.git 配下のファイル（${filePath}）が不正な種別です。`);
+		}
+		return fs.readFileSync(filePath, "utf8");
+	} catch (error) {
+		if (error?.code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+function listOptionalDirEntries(dirPath: string) {
+	try {
+		const stats = fs.lstatSync(dirPath);
+		if (stats.isSymbolicLink() || !stats.isDirectory()) {
+			throw new Error(
+				`.git 配下のディレクトリ（${dirPath}）が不正な種別です。`,
+			);
+		}
+		return fs.readdirSync(dirPath).sort();
+	} catch (error) {
+		if (error?.code === "ENOENT") return [];
+		throw error;
+	}
+}
+
+function snapshotDotGitEntry(cwd: string): DotGitSnapshot {
+	const dotGitPath = path.join(cwd, ".git");
+	const stats = fs.lstatSync(dotGitPath);
+	if (stats.isSymbolicLink()) {
+		throw new Error(".git にシンボリックリンクは使用できません。");
+	}
+	if (stats.isFile()) {
+		return { kind: "file", content: fs.readFileSync(dotGitPath, "utf8") };
+	}
+	if (stats.isDirectory()) {
+		return {
+			kind: "dir",
+			head: readOptionalUtf8File(path.join(dotGitPath, "HEAD")),
+			config: readOptionalUtf8File(path.join(dotGitPath, "config")),
+			hooks: listOptionalDirEntries(path.join(dotGitPath, "hooks")),
+		};
+	}
+	throw new Error(".git の種別が不正です。");
+}
+
+function assertDotGitEntryUnchanged(before: DotGitSnapshot, cwd: string) {
+	let after: DotGitSnapshot;
+	try {
+		after = snapshotDotGitEntry(cwd);
+	} catch (error) {
+		throw new Error(
+			`実装工程中に .git エントリが改変または破損したため中断しました: ${error.message}`,
+		);
+	}
+	if (!isDeepStrictEqual(before, after)) {
+		throw new Error(
+			"実装工程中に .git エントリ（参照・設定・フック）が変更されたため中断しました。",
+		);
+	}
+}
+
+const safeGitFlags = [
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.hooksPath=/dev/null",
+];
+
+async function readGitState(
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const sanitizedEnv = {
+		...stripSecretEnvironment(env),
+		GIT_TERMINAL_PROMPT: "0",
+	};
+	const [headRes, symRes, refsRes] = await Promise.all([
+		runCommand(["git", ...safeGitFlags, "rev-parse", "HEAD"], {
+			cwd,
+			env: sanitizedEnv,
+			timeout: 30,
+		}),
+		runCommand(["git", ...safeGitFlags, "symbolic-ref", "-q", "HEAD"], {
+			cwd,
+			env: sanitizedEnv,
+			timeout: 30,
+			allowNonZero: true,
+		}),
+		runCommand(
+			[
+				"git",
+				...safeGitFlags,
+				"for-each-ref",
+				"--format=%(refname) %(objectname)",
+			],
+			{
+				cwd,
+				env: sanitizedEnv,
+				timeout: 30,
+			},
+		),
+	]);
+	return {
+		head: headRes.stdout.toString("utf8").trim(),
+		symbolicRef: symRes.code === 0 ? symRes.stdout.toString("utf8").trim() : "",
+		refs: refsRes.stdout.toString("utf8").trim(),
+	};
+}
+
+async function assertGitStateUnchanged(
+	before: { head: string; symbolicRef: string; refs: string },
+	cwd: string,
+	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+) {
+	const after = await readGitState(cwd, { env });
+	if (
+		after.head !== before.head ||
+		after.symbolicRef !== before.symbolicRef ||
+		after.refs !== before.refs
+	) {
+		throw new Error(
+			"実装工程中に Git の HEAD・ブランチ参照・または refs が変更されたため中断しました。コミットやブランチ操作は行わないでください。",
+		);
+	}
+}
+
 export async function runImplementStage({
 	issue,
 	tier = null,
@@ -461,11 +615,20 @@ export async function runImplementStage({
 		tier,
 	});
 	const settings = agent.config("implement");
-	agent.assertWritableProvider(settings, "implement");
+	agent.assertWritableProvider(settings, "implement", {
+		allowSandboxCommands: true,
+	});
 	await agent.check(["implement"], { log: console.error });
 
 	const ignoredBefore = await snapshotIgnoredFiles(worktreePath, { env });
-	const prompt = buildImplementPrompt({ issue, cwd: worktreePath });
+	const dotGitBefore = snapshotDotGitEntry(worktreePath);
+	const gitStateBefore = await readGitState(worktreePath, { env });
+	const allowedIgnoredPatterns = resolveCleanIgnoredPaths({ env });
+	const prompt = buildImplementPrompt({
+		issue,
+		cwd: worktreePath,
+		verifyCommand,
+	});
 	const { data } = await agent.runWritableStructured(
 		settings,
 		prompt,
@@ -473,23 +636,33 @@ export async function runImplementStage({
 		{
 			allowWritePaths: [worktreePath],
 			denyWritePaths: writableDenyPaths,
+			allowSandboxCommands: true,
 			role: "implement",
 		},
 	);
-	await assertNoIgnoredFileChanges(ignoredBefore, worktreePath, { env });
+	assertDotGitEntryUnchanged(dotGitBefore, worktreePath);
+	await assertGitStateUnchanged(gitStateBefore, worktreePath, { env });
+	await assertNoIgnoredFileChanges(ignoredBefore, worktreePath, {
+		env,
+		allowedIgnoredPatterns,
+	});
 	const parsed = validateImplementResult(data);
+	const changes = await listWorkingTreeChanges(worktreePath, { env });
 
 	if (parsed.status === "needs_human") {
+		const checked =
+			changes.entries.length > 0
+				? validateImplementedPaths(changes, worktreePath).paths
+				: [];
 		return {
 			ok: false,
 			reason: "needs_human",
 			error: parsed.summary,
 			summary: parsed.summary,
-			paths: [],
+			paths: checked,
 		};
 	}
 
-	const changes = await listWorkingTreeChanges(worktreePath, { env });
 	const { paths } = validateImplementedPaths(changes, worktreePath);
 	if (paths.some(isVerificationExecutablePath)) {
 		return {

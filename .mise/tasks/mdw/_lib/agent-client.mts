@@ -201,9 +201,38 @@ function agyReadOnlySettings(tools) {
 	});
 }
 
+// 補助的なコマンド抑止ルール。主防御は OS サンドボックス境界および事後検証（.git・全 refs・保護対象パス）。
+const agySandboxDeniedCommands = [
+	"command(git push)",
+	"command(git commit)",
+	"command(git config)",
+	"command(git branch)",
+	"command(git switch)",
+	"command(git checkout)",
+	"command(git reset)",
+	"command(git update-ref)",
+	"command(gh)",
+];
+
+const claudeSandboxDeniedCommands = [
+	"Bash(git push*)",
+	"Bash(git commit*)",
+	"Bash(git config*)",
+	"Bash(git branch*)",
+	"Bash(git switch*)",
+	"Bash(git checkout*)",
+	"Bash(git reset*)",
+	"Bash(git update-ref*)",
+	"Bash(gh *)",
+];
+
 function agyWritableSettings(
 	cwd,
-	{ allowWritePaths = [], denyWritePaths = [] } = {},
+	{
+		allowWritePaths = [],
+		denyWritePaths = [],
+		allowSandboxCommands = false,
+	} = {},
 ) {
 	const writeAllows =
 		allowWritePaths.length > 0
@@ -219,9 +248,13 @@ function agyWritableSettings(
 		enableTerminalSandbox: true,
 		toolPermission: "request-review",
 		permissions: {
-			allow: [`read_file(${cwd})`, ...writeAllows],
+			allow: [
+				`read_file(${cwd})`,
+				...writeAllows,
+				...(allowSandboxCommands ? ["command(*)"] : []),
+			],
 			deny: [
-				"command(*)",
+				...(allowSandboxCommands ? agySandboxDeniedCommands : ["command(*)"]),
 				"read_url(*)",
 				"execute_url(*)",
 				"mcp(*)",
@@ -231,7 +264,10 @@ function agyWritableSettings(
 	});
 }
 
-function claudeWritableSettings(denyWritePaths = []) {
+function claudeWritableSettings(
+	denyWritePaths = [],
+	{ allowSandboxCommands = false } = {},
+) {
 	const patterns = [
 		...new Set([
 			".git/**",
@@ -255,10 +291,30 @@ function claudeWritableSettings(denyWritePaths = []) {
 			),
 		]),
 	];
-	const deny = [
-		"Bash(*)",
-		...patterns.flatMap((pattern) => [`Edit(${pattern})`, `Write(${pattern})`]),
-	];
+	const writeDeny = patterns.flatMap((pattern) => [
+		`Edit(${pattern})`,
+		`Write(${pattern})`,
+	]);
+	if (allowSandboxCommands) {
+		return JSON.stringify({
+			sandbox: {
+				enabled: true,
+				autoAllowBashIfSandboxed: true,
+				allowUnsandboxedCommands: false,
+				network: { allowedDomains: [] },
+				filesystem: { denyWrite: patterns },
+			},
+			permissions: {
+				deny: [
+					"WebFetch(*)",
+					"WebSearch(*)",
+					...claudeSandboxDeniedCommands,
+					...writeDeny,
+				],
+			},
+		});
+	}
+	const deny = ["Bash(*)", ...writeDeny];
 	return JSON.stringify({ permissions: { deny } });
 }
 
@@ -305,9 +361,47 @@ function config(workflow, role, env, cwd, tier: ModelTier | null = null) {
 		executable: executableOnPath(provider, env, cwd),
 	};
 }
-export function childEnvironment(provider, billing, environment = process.env) {
+const secretEnvPattern =
+	/(?:TOKEN|SECRET|API_?KEY|PRIVATE_?KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH(?:_|$))/i;
+const explicitSecretEnvKeys = new Set([
+	"GH_TOKEN",
+	"GITHUB_TOKEN",
+	"OPENAI_API_KEY",
+	"CODEX_API_KEY",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"MDW_ANTHROPIC_API_KEY",
+	"AWF_ANTHROPIC_API_KEY",
+	"REVIEW_ANTHROPIC_API_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"NPM_TOKEN",
+	"NODE_AUTH_TOKEN",
+]);
+
+export function stripSecretEnvironment(
+	environment: NodeJS.ProcessEnv = process.env,
+) {
+	const sanitized: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(environment)) {
+		if (explicitSecretEnvKeys.has(key) || secretEnvPattern.test(key)) continue;
+		sanitized[key] = value;
+	}
+	return sanitized;
+}
+
+export function childEnvironment(
+	provider,
+	billing,
+	environment = process.env,
+	{ stripSecrets = false } = {},
+) {
 	const env = { ...environment };
 	const apiKey = env.MDW_ANTHROPIC_API_KEY || env.AWF_ANTHROPIC_API_KEY || "";
+	const sanitized = stripSecrets ? stripSecretEnvironment(env) : env;
 	for (const key of [
 		"MDW_ANTHROPIC_API_KEY",
 		"AWF_ANTHROPIC_API_KEY",
@@ -326,13 +420,13 @@ export function childEnvironment(provider, billing, environment = process.env) {
 		"GOOGLE_GENAI_USE_VERTEXAI",
 		"AGY_ADC_AUTH",
 	])
-		delete env[key];
+		delete sanitized[key];
 	if (provider === "claude" && billing === "api") {
 		if (!apiKey)
 			throw new Error("Claude APIには MDW_ANTHROPIC_API_KEY が必要です。");
-		env.ANTHROPIC_API_KEY = apiKey;
+		sanitized.ANTHROPIC_API_KEY = apiKey;
 	}
-	return env;
+	return sanitized;
 }
 export const maxTimeoutSeconds = 86400;
 
@@ -582,11 +676,13 @@ export class AgentClient {
 			claudeExtraArgs = [],
 			agySettings,
 			agyInput,
+			stripSecrets = false,
 			role,
 		},
 	) {
 		const { provider, model, effort, billing, executable } = settings;
-		const env = childEnvironment(provider, billing, this.#environment);
+		const opts = { stripSecrets };
+		const env = childEnvironment(provider, billing, this.#environment, opts);
 		const timeout = this.timeoutSeconds(role);
 		let data: ReturnType<typeof readJson>;
 		let permissionDenials = 0;
@@ -732,11 +828,28 @@ export class AgentClient {
 		});
 	}
 
-	assertWritableProvider(settings, role?: string) {
+	assertWritableProvider(
+		settings,
+		role?: string,
+		{ allowSandboxCommands = false }: { allowSandboxCommands?: boolean } = {},
+	) {
+		const envKeyPrefix = `MDW_${this.workflow.toUpperCase()}${role ? `_${role.toUpperCase()}` : ""}`;
 		if (settings?.provider === "codex") {
-			const envKey = `MDW_${this.workflow.toUpperCase()}${role ? `_${role.toUpperCase()}` : ""}_PROVIDER`;
+			const envKey = `${envKeyPrefix}_PROVIDER`;
+			const reason = allowSandboxCommands
+				? "保護対象パスへの書き込み禁止をプロバイダー側で指定できないため"
+				: "シェル実行を禁止できないため";
 			throw new Error(
-				`書き込みを伴う構造化実行ではシェル実行を禁止できないため codex は使用できません。${envKey} に agy または claude を指定してください。`,
+				`書き込みを伴う構造化実行では${reason} codex は使用できません。${envKey} に agy または claude を指定してください。`,
+			);
+		}
+		if (
+			allowSandboxCommands &&
+			settings?.provider === "claude" &&
+			settings?.billing === "api"
+		) {
+			throw new Error(
+				`サンドボックス内コマンド実行を許可する工程では ANTHROPIC_API_KEY のシェル露出を防ぐため claude の api 課金は使用できません。${envKeyPrefix}_BILLING=subscription または ${envKeyPrefix}_PROVIDER=agy を指定してください。`,
 			);
 		}
 	}
@@ -748,29 +861,35 @@ export class AgentClient {
 		{
 			allowWritePaths = [],
 			denyWritePaths = [],
+			allowSandboxCommands = false,
 			role,
 		}: {
 			allowWritePaths?: string[];
 			denyWritePaths?: string[];
+			allowSandboxCommands?: boolean;
 			role?: string;
 		} = {},
 	) {
-		this.assertWritableProvider(settings, role);
+		this.assertWritableProvider(settings, role, { allowSandboxCommands });
 		return await this.#executeStructured(settings, prompt, schema, {
 			codexSandbox: "workspace-write",
-			claudeTools: "Read,Grep,Glob,Edit,Write",
+			claudeTools: allowSandboxCommands
+				? "Read,Grep,Glob,Edit,Write,Bash"
+				: "Read,Grep,Glob,Edit,Write",
 			claudePermissionMode: "acceptEdits",
 			claudeExtraArgs: [
 				"--setting-sources",
 				"",
 				"--settings",
-				claudeWritableSettings(denyWritePaths),
+				claudeWritableSettings(denyWritePaths, { allowSandboxCommands }),
 			],
 			agySettings: agyWritableSettings(this.cwd, {
 				allowWritePaths,
 				denyWritePaths,
+				allowSandboxCommands,
 			}),
 			agyInput: prompt,
+			stripSecrets: allowSandboxCommands,
 			role,
 		});
 	}

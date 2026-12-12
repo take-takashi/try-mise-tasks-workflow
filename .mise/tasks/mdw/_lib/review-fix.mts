@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { timeoutSeconds } from "./agent-client.mts";
+import { stripSecretEnvironment, timeoutSeconds } from "./agent-client.mts";
 import { runCommand } from "./command.mts";
 import {
 	addIssueLabels,
@@ -10,6 +10,7 @@ import {
 	parseGithubRepoFromRemote,
 } from "./github-pr.mts";
 import { replyToReviewThread } from "./review-threads.mts";
+import { matchesCleanIgnoredPattern } from "./worktree.mts";
 
 export { parseGithubRepoFromRemote };
 
@@ -45,26 +46,6 @@ const verificationConfigFiles = new Set([
 	"biome.json",
 	"biome.jsonc",
 	"tsconfig.json",
-]);
-const secretEnvPattern =
-	/(?:^|_)(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL)(?:$|_)/i;
-const explicitSecretEnvKeys = new Set([
-	"GH_TOKEN",
-	"GITHUB_TOKEN",
-	"OPENAI_API_KEY",
-	"CODEX_API_KEY",
-	"ANTHROPIC_API_KEY",
-	"ANTHROPIC_AUTH_TOKEN",
-	"MDW_ANTHROPIC_API_KEY",
-	"AWF_ANTHROPIC_API_KEY",
-	"REVIEW_ANTHROPIC_API_KEY",
-	"GEMINI_API_KEY",
-	"GOOGLE_API_KEY",
-	"AWS_ACCESS_KEY_ID",
-	"AWS_SECRET_ACCESS_KEY",
-	"AWS_SESSION_TOKEN",
-	"NPM_TOKEN",
-	"NODE_AUTH_TOKEN",
 ]);
 
 function hasControlChar(value) {
@@ -291,20 +272,33 @@ async function runGit(
 		input = "",
 		timeout = 30,
 		env = process.env,
+		stripSecrets = false,
 	}: {
 		cwd?: string;
 		input?: string;
 		timeout?: number;
 		env?: NodeJS.ProcessEnv;
+		stripSecrets?: boolean;
 	},
 ) {
-	const { stdout, stderr, code, signal } = await runCommand(["git", ...args], {
-		cwd,
-		env: { ...env, GIT_TERMINAL_PROMPT: "0" },
-		input,
-		timeout,
-		allowNonZero: true,
-	});
+	const baseEnv = stripSecrets ? stripSecretEnvironment(env) : env;
+	const { stdout, stderr, code, signal } = await runCommand(
+		[
+			"git",
+			"-c",
+			"core.fsmonitor=false",
+			"-c",
+			"core.hooksPath=/dev/null",
+			...args,
+		],
+		{
+			cwd,
+			env: { ...baseEnv, GIT_TERMINAL_PROMPT: "0" },
+			input,
+			timeout,
+			allowNonZero: true,
+		},
+	);
 	if (code !== 0) {
 		const detail = summarizeCommandOutput(stdout, stderr, 300);
 		throw new Error(
@@ -435,7 +429,11 @@ export async function listWorkingTreeChanges(
 	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
 ) {
 	const raw = (
-		await runGit(["status", "--porcelain", "-z", "-uall"], { cwd, env })
+		await runGit(["status", "--porcelain", "-z", "-uall"], {
+			cwd,
+			env,
+			stripSecrets: true,
+		})
 	).toString("utf8");
 	if (!raw) return { entries: [], paths: [] };
 	const tokens = raw.split("\0");
@@ -473,6 +471,7 @@ export async function snapshotIgnoredFiles(
 		await runGit(["status", "--porcelain", "-z", "-uall", "--ignored"], {
 			cwd,
 			env,
+			stripSecrets: true,
 		})
 	).toString("utf8");
 	const snapshot = new Map<string, string>();
@@ -511,15 +510,27 @@ export async function snapshotIgnoredFiles(
 export async function assertNoIgnoredFileChanges(
 	beforeSnapshot,
 	cwd: string,
-	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+	{
+		env = process.env,
+		allowedIgnoredPatterns = [],
+	}: { env?: NodeJS.ProcessEnv; allowedIgnoredPatterns?: string[] } = {},
 ) {
 	const afterSnapshot = await snapshotIgnoredFiles(cwd, { env });
 	const changed = [];
+	const isAllowedIgnored = (filePath: string) =>
+		!isProtectedPath(filePath) &&
+		allowedIgnoredPatterns.some((pattern) =>
+			matchesCleanIgnoredPattern(filePath, pattern),
+		);
 	for (const [filePath, sig] of afterSnapshot.entries()) {
-		if (beforeSnapshot.get(filePath) !== sig) changed.push(filePath);
+		if (beforeSnapshot.get(filePath) !== sig && !isAllowedIgnored(filePath)) {
+			changed.push(filePath);
+		}
 	}
 	for (const filePath of beforeSnapshot.keys()) {
-		if (!afterSnapshot.has(filePath)) changed.push(filePath);
+		if (!afterSnapshot.has(filePath) && !isAllowedIgnored(filePath)) {
+			changed.push(filePath);
+		}
 	}
 	if (changed.length > 0) {
 		throw new Error(
@@ -580,12 +591,7 @@ export function validateChangedPaths(changes, allowedPaths, cwd) {
 }
 
 export function verificationEnvironment(environment = process.env) {
-	const sanitized = {};
-	for (const [key, value] of Object.entries(environment)) {
-		if (explicitSecretEnvKeys.has(key) || secretEnvPattern.test(key)) continue;
-		sanitized[key] = value;
-	}
-	return sanitized;
+	return stripSecretEnvironment(environment);
 }
 
 function summarizeCommandOutput(stdout, stderr, maxChars = 500) {

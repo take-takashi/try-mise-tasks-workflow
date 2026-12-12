@@ -445,7 +445,10 @@ export function resolveCleanIgnoredPaths({
 	return [...new Set(patterns)];
 }
 
-function matchesCleanIgnoredPattern(relativePath: string, pattern: string) {
+export function matchesCleanIgnoredPattern(
+	relativePath: string,
+	pattern: string,
+) {
 	const normalized = relativePath.replace(/\/+$/, "");
 	const pathSegments = normalized.split("/");
 	const patternSegments = pattern.split("/");

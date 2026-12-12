@@ -85,6 +85,7 @@ export async function run({
 	preflightAgent.assertWritableProvider(
 		preflightAgent.config("implement"),
 		"implement",
+		{ allowSandboxCommands: true },
 	);
 
 	// 対象 Issue の投稿者権限（OWNER / MEMBER / COLLABORATOR）を起動前に検証する。
