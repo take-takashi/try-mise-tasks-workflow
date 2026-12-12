@@ -1649,6 +1649,23 @@ test("validateChangedPaths と rollbackWorkingTree の単体動作を検証す�
 		assertNoIgnoredFileChanges(dirSnapshotBefore, dir),
 		/dist\/nested\/keep\.js/,
 	);
+
+	// 既存除外ディレクトリ配下への新規ファイル追加は rollbackWorkingTree で正常に削除・復元でき、
+	// スナップショット上限超過エラーは親ディレクトリの catch に握りつぶされず伝播する。
+	fs.writeFileSync(path.join(dir, "dist/nested/keep.js"), "keep\n");
+	const dirRollbackBefore = await snapshotIgnoredFiles(dir);
+	fs.writeFileSync(path.join(dir, "dist/nested/temp.js"), "temp\n");
+	await rollbackWorkingTree(dir, { ignoredBefore: dirRollbackBefore });
+	assert.equal(fs.existsSync(path.join(dir, "dist/nested/temp.js")), false);
+	assert.equal(
+		fs.readFileSync(path.join(dir, "dist/nested/keep.js"), "utf8"),
+		"keep\n",
+	);
+	fs.writeFileSync(path.join(dir, "dist/nested/extra.js"), "extra\n");
+	await assert.rejects(
+		snapshotIgnoredFiles(dir, { maxEntries: 1 }),
+		/スナップショット上限（1件）を超えました/,
+	);
 });
 
 test("検証コマンドは MDW_VERIFY_TIMEOUT_SECONDS を独立して参照する", async (t) => {

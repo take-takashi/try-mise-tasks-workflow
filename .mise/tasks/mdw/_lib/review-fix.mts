@@ -563,57 +563,66 @@ function snapshotIgnoredEntry(
 	snapshot: Map<string, string>,
 	cwd: string,
 	filePath: string,
-	budget: { remaining: number },
+	budget: { remaining: number; limit: number },
 ) {
 	if (budget.remaining <= 0) {
 		throw new Error(
-			`Git 除外対象ファイルのスナップショット上限（${maxIgnoredSnapshotEntries}件）を超えました。`,
+			`Git 除外対象ファイルのスナップショット上限（${budget.limit}件）を超えました。`,
 		);
 	}
 	budget.remaining--;
 	const absolute = path.join(cwd, filePath);
+	let stat: fs.Stats;
 	try {
-		const stat = fs.lstatSync(absolute);
-		if (stat.isSymbolicLink()) {
-			let linkTarget = "";
-			try {
-				linkTarget = fs.readlinkSync(absolute);
-			} catch {}
-			snapshot.set(filePath, `L:${stat.size}:${stat.mtimeMs}:${linkTarget}`);
-		} else if (stat.isDirectory()) {
-			snapshot.set(filePath, `D:${stat.ino}:${stat.mtimeMs}`);
-			const normalizedDir = filePath.replace(/\/+$/, "");
-			const children = fs.readdirSync(absolute).sort();
-			for (const child of children) {
-				snapshotIgnoredEntry(
-					snapshot,
-					cwd,
-					`${normalizedDir}/${child}`,
-					budget,
-				);
-			}
-		} else if (stat.isFile()) {
-			let digest = "";
-			if (stat.size <= 1024 * 1024) {
-				try {
-					digest = `:${crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex")}`;
-				} catch {}
-			}
-			snapshot.set(
-				filePath,
-				`F:${stat.size}:${stat.mtimeMs}:${stat.ino}${digest}`,
-			);
-		} else {
-			snapshot.set(filePath, `O:${stat.size}:${stat.mtimeMs}`);
-		}
+		stat = fs.lstatSync(absolute);
 	} catch {
 		snapshot.set(filePath, "missing");
+		return;
 	}
+	if (stat.isSymbolicLink()) {
+		let linkTarget = "";
+		try {
+			linkTarget = fs.readlinkSync(absolute);
+		} catch {}
+		snapshot.set(filePath, `L:${stat.size}:${stat.mtimeMs}:${linkTarget}`);
+		return;
+	}
+	if (stat.isDirectory()) {
+		snapshot.set(filePath, `D:${stat.ino}`);
+		let children: string[] = [];
+		try {
+			children = fs.readdirSync(absolute).sort();
+		} catch {
+			return;
+		}
+		const normalizedDir = filePath.replace(/\/+$/, "");
+		for (const child of children) {
+			snapshotIgnoredEntry(snapshot, cwd, `${normalizedDir}/${child}`, budget);
+		}
+		return;
+	}
+	if (stat.isFile()) {
+		let digest = "";
+		if (stat.size <= 1024 * 1024) {
+			try {
+				digest = `:${crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex")}`;
+			} catch {}
+		}
+		snapshot.set(
+			filePath,
+			`F:${stat.size}:${stat.mtimeMs}:${stat.ino}${digest}`,
+		);
+		return;
+	}
+	snapshot.set(filePath, `O:${stat.size}:${stat.mtimeMs}`);
 }
 
 export async function snapshotIgnoredFiles(
 	cwd: string,
-	{ env = process.env }: { env?: NodeJS.ProcessEnv } = {},
+	{
+		env = process.env,
+		maxEntries = maxIgnoredSnapshotEntries,
+	}: { env?: NodeJS.ProcessEnv; maxEntries?: number } = {},
 ) {
 	const raw = (
 		await runGit(["status", "--porcelain", "-z", "-uall", "--ignored"], {
@@ -626,7 +635,7 @@ export async function snapshotIgnoredFiles(
 	if (!raw) return snapshot;
 	const tokens = raw.split("\0");
 	if (tokens[tokens.length - 1] === "") tokens.pop();
-	const budget = { remaining: maxIgnoredSnapshotEntries };
+	const budget = { remaining: maxEntries, limit: maxEntries };
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index];
 		if (token.length < 4 || token[2] !== " ") continue;
