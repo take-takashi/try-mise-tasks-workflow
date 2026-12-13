@@ -513,6 +513,287 @@ export function timeoutSeconds(
 	}
 	return defaultSeconds;
 }
+const maxDeniedActionItems = 5;
+const maxDeniedFieldLength = 160;
+const allowedDeniedMetadataKeys = new Set([
+	"code",
+	"error_code",
+	"errorcode",
+	"type",
+	"kind",
+	"category",
+	"status",
+	"decision",
+	"source",
+]);
+const subcommandExecutables = new Set([
+	"git",
+	"gh",
+	"mise",
+	"npm",
+	"pnpm",
+	"yarn",
+	"npx",
+	"docker",
+	"kubectl",
+	"cargo",
+	"go",
+	"uv",
+	"pip",
+	"brew",
+	"apt",
+	"systemctl",
+]);
+const deniedCommandSecretPrefixPattern =
+	/^(?:sk|pk|rk|gh[pousr]|glpat|xox[baprs]|akia|asia)[-_]/i;
+const deniedPathTargetKeys = [
+	"path",
+	"file_path",
+	"filePath",
+	"target_path",
+	"targetPath",
+	"target",
+	"file",
+	"Path",
+	"TargetFile",
+] as const;
+const deniedCommandTargetKeys = ["command", "cmd", "CommandLine"] as const;
+const deniedUrlTargetKeys = ["url", "uri", "Url"] as const;
+const deniedPolicyTargetKeys = ["permission", "rule"] as const;
+
+function sanitizeDeniedText(value: unknown, maxLen = maxDeniedFieldLength) {
+	if (typeof value !== "string") return "";
+	let normalized = "";
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		normalized += code <= 0x1f || code === 0x7f ? " " : value[index];
+	}
+	const trimmed = normalized.replace(/\s+/g, " ").trim();
+	if (!trimmed) return "";
+	return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen)}…` : trimmed;
+}
+
+function sanitizeDeniedUrl(raw: unknown) {
+	if (typeof raw !== "string") return "";
+	const trimmed = sanitizeDeniedText(raw, 2048);
+	if (!trimmed) return "";
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.host) {
+			return sanitizeDeniedText(`${parsed.protocol}//${parsed.host}`);
+		}
+		return sanitizeDeniedText(`${parsed.protocol}[redacted]`);
+	} catch {
+		return "[redacted-url]";
+	}
+}
+
+function sanitizeDeniedPathTarget(value: unknown) {
+	const text = sanitizeDeniedText(value);
+	if (!text) return "";
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+		return sanitizeDeniedUrl(value);
+	}
+	return text;
+}
+
+function sanitizeDeniedCommand(raw: unknown) {
+	if (typeof raw !== "string") return "";
+	const normalized = sanitizeDeniedText(raw, 2048);
+	if (!normalized) return "";
+	let rest = normalized;
+	let hadLeadingEnv = false;
+	while (rest) {
+		const envMatch =
+			/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\S+)(?:\s+|$)/.exec(
+				rest,
+			);
+		if (!envMatch) break;
+		hadLeadingEnv = true;
+		rest = rest.slice(envMatch[0].length);
+	}
+	if (!rest) return "[redacted-command]";
+	const tokens = rest.split(/\s+/).filter(Boolean);
+	const firstToken = tokens[0];
+	if (!firstToken || !/^[A-Za-z0-9._/+~-]+$/.test(firstToken)) {
+		return "[redacted-command]";
+	}
+	const execName = firstToken.includes("/")
+		? path.posix.basename(firstToken)
+		: firstToken;
+	if (
+		!/^[a-z][a-z0-9.+-]{0,31}$/.test(execName) ||
+		deniedCommandSecretPrefixPattern.test(execName)
+	) {
+		return "[redacted-command]";
+	}
+	if (subcommandExecutables.has(execName) && tokens.length >= 2) {
+		const subcommand = tokens[1];
+		if (
+			/^[a-z][a-z0-9:-]{0,31}$/.test(subcommand) &&
+			!deniedCommandSecretPrefixPattern.test(subcommand)
+		) {
+			return tokens.length > 2 || hadLeadingEnv
+				? `${execName} ${subcommand} …`
+				: `${execName} ${subcommand}`;
+		}
+	}
+	return tokens.length > 1 || hadLeadingEnv ? `${execName} …` : execName;
+}
+
+function firstStringField(
+	record: Record<string, unknown> | null | undefined,
+	keys: readonly string[],
+) {
+	if (!record || typeof record !== "object") return "";
+	for (const key of keys) {
+		const text = sanitizeDeniedText(record[key]);
+		if (text) return text;
+	}
+	return "";
+}
+
+function firstMappedField(
+	record: Record<string, unknown> | null | undefined,
+	keys: readonly string[],
+	mapper: (value: unknown) => string,
+) {
+	if (!record || typeof record !== "object") return "";
+	for (const key of keys) {
+		const text = mapper(record[key]);
+		if (text) return text;
+	}
+	return "";
+}
+
+function parseNestedRecord(candidate: unknown): Record<string, unknown> | null {
+	if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+		return candidate as Record<string, unknown>;
+	}
+	if (typeof candidate === "string" && candidate.trim().startsWith("{")) {
+		try {
+			const parsed = JSON.parse(candidate);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch {}
+	}
+	return null;
+}
+
+function redactDeniedObject(record: Record<string, unknown>) {
+	const summary: Record<string, string | number | boolean> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (!allowedDeniedMetadataKeys.has(key.toLowerCase())) continue;
+		if (typeof value === "number" || typeof value === "boolean") {
+			summary[key] = value;
+		} else if (typeof value === "string") {
+			const text = sanitizeDeniedText(value, 64);
+			if (text) summary[key] = text;
+		}
+	}
+	if (Object.keys(summary).length > 0) {
+		return sanitizeDeniedText(JSON.stringify(summary));
+	}
+	const keys = Object.keys(record)
+		.map((key) => sanitizeDeniedText(key, 40))
+		.filter(Boolean);
+	if (keys.length === 0) return "";
+	const shownKeys = keys.slice(0, maxDeniedActionItems);
+	const suffix =
+		keys.length > shownKeys.length
+			? `, …+${keys.length - shownKeys.length}`
+			: "";
+	return sanitizeDeniedText(`redacted(keys: ${shownKeys.join(", ")}${suffix})`);
+}
+
+function formatSingleDeniedAction(item: unknown) {
+	if (typeof item === "string") return sanitizeDeniedText(item) || "unknown";
+	if (!item || typeof item !== "object" || Array.isArray(item)) {
+		return sanitizeDeniedText(String(item)) || "unknown";
+	}
+	const record = item as Record<string, unknown>;
+	const primaryTool = firstStringField(record, [
+		"action",
+		"tool_name",
+		"toolName",
+		"tool",
+		"name",
+	]);
+	const displayName = firstStringField(record, ["display_name", "displayName"]);
+	const toolLabel =
+		primaryTool &&
+		displayName &&
+		primaryTool.toLowerCase() !== displayName.toLowerCase()
+			? `${primaryTool} (${displayName})`
+			: primaryTool || displayName;
+
+	let nestedInput: Record<string, unknown> | null = null;
+	for (const candidate of [
+		record.tool_input,
+		record.input,
+		record.args,
+		record.arguments,
+		record.params,
+	]) {
+		nestedInput = parseNestedRecord(candidate);
+		if (nestedInput) break;
+	}
+
+	const target =
+		firstMappedField(record, deniedPathTargetKeys, sanitizeDeniedPathTarget) ||
+		firstMappedField(
+			nestedInput,
+			deniedPathTargetKeys,
+			sanitizeDeniedPathTarget,
+		) ||
+		firstMappedField(record, deniedCommandTargetKeys, sanitizeDeniedCommand) ||
+		firstMappedField(
+			nestedInput,
+			deniedCommandTargetKeys,
+			sanitizeDeniedCommand,
+		) ||
+		firstMappedField(record, deniedUrlTargetKeys, sanitizeDeniedUrl) ||
+		firstMappedField(nestedInput, deniedUrlTargetKeys, sanitizeDeniedUrl) ||
+		firstStringField(record, deniedPolicyTargetKeys);
+
+	const reason = firstStringField(record, [
+		"reason",
+		"message",
+		"detail",
+		"description",
+		"summary",
+	]);
+
+	if (toolLabel) {
+		let formatted = target ? `${toolLabel}: ${target}` : toolLabel;
+		if (
+			reason &&
+			reason !== target &&
+			reason.toLowerCase() !== toolLabel.toLowerCase()
+		) {
+			formatted += target ? ` (${reason})` : `: ${reason}`;
+		}
+		return formatted;
+	}
+	if (target) {
+		return reason && reason !== target ? `${target} (${reason})` : target;
+	}
+	if (reason) return reason;
+	return redactDeniedObject(record) || "unknown";
+}
+
+export function formatDeniedActions(denials: unknown[]) {
+	if (!Array.isArray(denials) || denials.length === 0) return "";
+	const shown = denials
+		.slice(0, maxDeniedActionItems)
+		.map((item) => formatSingleDeniedAction(item));
+	const remaining = denials.length - shown.length;
+	return remaining > 0
+		? `${shown.join(", ")} 他 ${remaining} 件`
+		: shown.join(", ");
+}
+
 // 一つの実行環境を保持し、認証確認と AI CLI の呼び出しに同じ設定を使う。
 export class AgentClient {
 	readonly cwd: string;
@@ -750,8 +1031,23 @@ export class AgentClient {
 			} catch {
 				throw new Error("Claudeの出力が不正なJSONです。");
 			}
-			if (!envelope || envelope.is_error || !("structured_output" in envelope))
+			if (
+				!envelope ||
+				envelope.is_error ||
+				!("structured_output" in envelope) ||
+				envelope.structured_output === null
+			) {
+				if (
+					Array.isArray(envelope?.permission_denials) &&
+					envelope.permission_denials.length
+				) {
+					const details = formatDeniedActions(envelope.permission_denials);
+					throw new Error(
+						`Claudeのツール使用が拒否されたため、構造化出力を取得できませんでした（${details}）。`,
+					);
+				}
 				throw new Error("Claudeの構造化出力がありません。");
+			}
 			data = envelope.structured_output;
 			permissionDenials = envelope.permission_denials?.length ?? 0;
 		} else {
@@ -792,15 +1088,18 @@ export class AgentClient {
 			}
 			if (
 				envelope?.status !== "SUCCESS" ||
-				!("structured_output" in envelope)
+				!("structured_output" in envelope) ||
+				envelope.structured_output === null
 			) {
 				if (
 					Array.isArray(envelope?.denied_actions) &&
 					envelope.denied_actions.length
-				)
+				) {
+					const details = formatDeniedActions(envelope.denied_actions);
 					throw new Error(
-						"agyのツール使用が拒否されたため、構造化出力を取得できませんでした。",
+						`agyのツール使用が拒否されたため、構造化出力を取得できませんでした（${details}）。`,
 					);
+				}
 				throw new Error("agyの構造化出力がありません。");
 			}
 			data = envelope.structured_output;
